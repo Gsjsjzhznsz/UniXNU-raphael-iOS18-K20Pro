@@ -3,14 +3,20 @@
 
   strip_tree.py ROOT
 
-Walks ROOT, keeps hard links unique (dev/ino), skips symlinks, and hands each Mach-O to pacstrip in this
-one process: the rewrite is 4 bytes for 4 bytes and the ad-hoc re-sign keeps the identifier, entitlements
-and CS options (ldid on Linux, pinned + SHA-256 checked by jailbreak.host_ldid on first use).
+Walks ROOT and hands each Mach-O to pacstrip in this one process: the rewrite is 4 bytes for 4 bytes and
+the ad-hoc re-sign keeps the identifier, entitlements and CS options (ldid on Linux, pinned + SHA-256
+checked by jailbreak.host_ldid on first use).
+
+Hard links are de-duplicated by (st_dev, st_ino) — but only when the filesystem reports a real inode.
+The HFS driver of the CI runner reports st_ino == 0 for some files, and a blind de-duplication then
+skips every file after the first one that shares that zero: that is how /usr/lib/dyld stayed arm64e in
+the first macOS root image, and its RETAB was the first undefined instruction dyld hit at exec.
 
 Kexts (MH_KEXT_BUNDLE) are rewritten but not re-signed: the pinned Procursus ldid rejects that file type
 ("Unsupported Mach-O type"), and this kernel does not load kexts from the root anyway.
 
-Prints `stripped=N unsigned=M failed=K`; exit code 1 only if a file could not be processed at all.
+Prints `stripped=N unsigned=M failed=K residual=P`; residual counts PAC words that pacstrip would still
+rewrite in a sample of critical files, so a silently skipped dyld/launchd fails the step.
 Used by .github/workflows/macos15-root.yml for the macOS 15.3 recovery root.
 """
 import os
@@ -24,10 +30,11 @@ import pacstrip  # noqa: E402
 
 MAGICS = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
 MH_KEXT_BUNDLE = 11
+CRITICAL = ('usr/lib/dyld', 'sbin/launchd', 'bin/sh', 'usr/libexec/xpcproxy')
 
 
-def rewrite_only(path):
-    """PAC-strip without re-signing (kexts: ldid refuses MH_KEXT_BUNDLE)."""
+def rewrite(path):
+    """PAC-strip the code in place (no signing yet)."""
     buf = bytearray(open(path, 'rb').read())
     counts, fj = Counter(), []
     for base in pacstrip.slices(buf):
@@ -40,10 +47,24 @@ def rewrite_only(path):
 def is_kext(path):
     with open(path, 'rb') as f:
         head = f.read(16)
-    if head[:4] != b'\xcf\xfa\xed\xfe':        # fat / 32-bit: sign normally
+    if head[:4] != b'\xcf\xfa\xed\xfe':
         return False
-    filetype = struct.unpack_from('<I', head, 12)[0]
-    return filetype == MH_KEXT_BUNDLE
+    return struct.unpack_from('<I', head, 12)[0] == MH_KEXT_BUNDLE
+
+
+def residual(path):
+    """How many words in PATH pacstrip would still rewrite."""
+    buf = open(path, 'rb').read()
+    n = 0
+    for base in pacstrip.slices(bytearray(buf)):
+        # walk the same way pacstrip does, counting only rewritable words
+        for w in struct.unpack_from('<%dI' % ((len(buf) - base) // 4), buf, base):
+            if (w >> 24) in pacstrip.PREFIX:
+                nw, cls = pacstrip.rewrite_word(w)
+                # FJCVTZS has no 1:1 rewrite and is emulated by kernel patch 0141.
+                if cls and nw is not None and not cls.startswith('FJCVTZS'):
+                    n += 1
+    return n
 
 
 def main():
@@ -51,7 +72,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     seen = set()
-    n = unsigned = fail = 0
+    n = unsigned = fail = dedup = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in dirnames if d != 'Volumes']
         for name in filenames:
@@ -60,18 +81,22 @@ def main():
                 st = os.lstat(path)
                 if os.path.islink(path) or not os.path.isfile(path):
                     continue
-                key = (st.st_dev, st.st_ino)
-                if key in seen:
-                    continue
+                key = (st.st_dev, st.st_ino) if st.st_ino else None
+                if key is not None:
+                    if key in seen:
+                        dedup += 1
+                        continue
+                    seen.add(key)
                 with open(path, 'rb') as f:
                     if f.read(4) not in MAGICS:
                         continue
             except OSError:
                 continue
-            seen.add(key)
             try:
+                # pacstrip.sign() only re-signs: the 4-byte-for-4-byte rewrite is
+                # process_slice, the same call its CLI main() makes before signing.
+                rewrite(path)
                 if is_kext(path):
-                    rewrite_only(path)
                     unsigned += 1
                 else:
                     pacstrip.sign(path)
@@ -82,8 +107,15 @@ def main():
             except Exception as e:           # ldid missing, unreadable slice, ...
                 fail += 1
                 print('ERR ', path, e)
-    print(f'stripped={n} unsigned={unsigned} failed={fail}')
-    return 1 if fail else 0
+    res = 0
+    for rel in CRITICAL:
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            r = residual(p)
+            res += r
+            print(f'residual {rel}: {r}')
+    print(f'stripped={n} unsigned={unsigned} failed={fail} dedup_skipped={dedup} residual={res}')
+    return 1 if (fail or res) else 0
 
 
 if __name__ == '__main__':
