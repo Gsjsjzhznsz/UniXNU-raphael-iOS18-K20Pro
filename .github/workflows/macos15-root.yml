@@ -90,9 +90,34 @@ jobs:
           mkdir -p basetree
           # Verified locally: 7z 26.x descends into the dmg, its GPT and the APFS volume, keeps symlinks.
           # The tree is 2.6 GB with /sbin/launchd, /usr/lib/dyld and the 978 MB dyld cache.
-          7z x -y "$DMG" -o"$WORK/basetree" >/tmp/7z.log 2>&1 || { tail -60 /tmp/7z.log; exit 1; }
+          # 7z exits 1 on the 10 in-volume symlinks whose target starts with ../ ("Dangerous symbolic link
+          # path was ignored", e.g. System/Library/User Template -> ../../Library/User Template); everything
+          # else is extracted. Recreate them from the log, then verify the tree.
+          7z x -y "$DMG" -o"$WORK/basetree" >/tmp/7z.log 2>&1 || true
+          grep 'Dangerous symbolic link path was ignored' /tmp/7z.log \
+            | sed -E 's/.*ignored : (.*) : (.*)$/\1|\2/' > /tmp/danger.txt || true
+          echo "== ignored symlinks to recreate: $(wc -l < /tmp/danger.txt)"
+          python3 - <<'PY'
+          import os, sys
+          root = os.environ['WORK'] + '/basetree'
+          n = 0
+          for line in open('/tmp/danger.txt'):
+              line = line.rstrip('\n')
+              if '|' not in line:
+                  continue
+              path, target = line.split('|', 1)
+              dst = os.path.join(root, path)
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              if os.path.lexists(dst):
+                  os.unlink(dst)
+              os.symlink(target, dst)
+              n += 1
+          print('recreated', n, 'symlinks')
+          PY
           du -sh "$WORK/basetree"
           ls "$WORK/basetree"
+          test -x "$WORK/basetree/sbin/launchd" || { echo "no launchd in the tree"; exit 1; }
+          test -f "$WORK/basetree/System/Library/dyld/dyld_shared_cache_arm64e" || { echo "no dyld cache"; exit 1; }
           python3 - <<'PY'
           import plistlib
           d = plistlib.load(open('/mnt/macos-build/basetree/System/Library/CoreServices/SystemVersion.plist', 'rb'))
