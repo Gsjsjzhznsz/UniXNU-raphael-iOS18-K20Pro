@@ -109,3 +109,28 @@ M1 是"能不能成"的判据；M1 过了，剩下都是驱动工程量。
 - artifact：`macos15-recovery-root`，846,656,403 B，zstd 单块
 
 内核：CI run 46409552849（xnu.yml, 15.3 / DEVELOPMENT / SWEET）产物 `xnu-kernel`（68 MB）。
+
+## 8. M1 上机件（2026-11-30 19:58 备好）
+
+| 文件 | 大小 | sha256 |
+| --- | --- | --- |
+| `/tmp/macroot/macos15-recovery.img` | 6 GiB HFSX | `e4f99f88f4ff204078431cec53dc990060e669b0a36056a71d5b77d06d98e57d` |
+| `/tmp/boot/boot-macos-recovery.img` | 70,631,424 B（CI 内核 + 改好的 unixnu.toml） | 见下方 `sha256sum` |
+
+启动参数（写进 FAT 的 `EFI/UniXNU/unixnu.toml`）：
+
+```
+debug=0xc serial=3 cpus=8 keepsyms=1 -v -recovery rd=ufsroot0 wdt=-1 sweetusb=2 sweetusblog=1
+sweettouchdelay=20 sweettouchboard=1 ufsrw=1 rootrw=1 sweetlog=0 sweetfb_noconsole=0 sweetpanel=0
+sweetfb_hz=30 sweetgpu=0 gic_timer_irq=19 launchd_unsecure_cache=1
+```
+
+刷机（手机在 fastboot）：
+
+```bash
+fastboot flash iosroot /tmp/macroot/macos15-recovery.img   # 覆盖 iOS 18 根（CI 可重建）
+fastboot boot  /tmp/boot/boot-macos-recovery.img           # RAM 启动，先不碰 boot 分区
+```
+
+判读：USB CDC-ECM 在 ~9 s 出现 → `tools/raphael/usblink.sh log` 抓 UDP 5140；出现
+`Darwin Kernel Version 24.3.0` 说明内核是 15.3 的；出现 `UNI-MACOS-BRINGUP-OK` 说明 launchd 已经跑起来。
