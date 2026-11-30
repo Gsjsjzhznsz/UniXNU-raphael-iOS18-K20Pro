@@ -181,13 +181,19 @@ jobs:
           sudo -E env HOME="$HOME" python3 tools/macos/strip_tree.py /mnt/macosroot 2>&1 | tail -15
           sudo -E env HOME="$HOME" python3 tools/renegade/pacstrip.py --scan /mnt/macosroot/usr/lib/dyld | tail -3
 
-      - name: 'Optional: PAC-strip the dyld shared cache'
+      - name: 'PAC-strip the dyld shared cache (macOS userland links against it)'
         if: inputs.strip_cache == 'true'
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd "$GITHUB_WORKSPACE"
-          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux bash tools/renegade/renegade cache \
-            /mnt/macosroot/System/Library/dyld 2>&1 | tail -20
+          # Every macOS binary (launchd included) runs its libSystem code from the cache: without this
+          # rewrite the first PAC instruction in a cached image is a SIGILL on this PAuth-less CPU.
+          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/pacstrip_cache.py \
+            /mnt/macosroot/System/Library/dyld --jobs "$(nproc)" 2>&1 | tail -20
+          grep -a -o 'corecrypto' /mnt/macosroot/System/Library/dyld/dyld_shared_cache_arm64e | head -1 || true
+          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/fips_rehmac.py \
+            /mnt/macosroot/System/Library/dyld --patch 2>&1 | tail -6 || \
+            echo "WARN: fips_rehmac skipped"
 
       - name: Fix owners, unmount, fsck
         run: |
