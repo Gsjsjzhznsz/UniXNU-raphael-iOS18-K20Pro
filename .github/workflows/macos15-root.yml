@@ -61,14 +61,6 @@ jobs:
             cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 pkg-config fdisk
           sudo modprobe hfsplus && grep hfsplus /proc/filesystems
 
-      - name: Build apfs-fuse (reads the recovery APFS volume)
-        run: |
-          set -euo pipefail
-          git clone -q --recursive https://github.com/sgan81/apfs-fuse /tmp/apfs-fuse
-          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/tmp/apfs-cmake.log
-          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/tmp/apfs-make.log 2>&1 || { tail -40 /tmp/apfs-make.log; exit 1; }
-          sudo install /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/
-
       - name: Install the ipsw CLI (AEA decryption)
         run: |
           set -euo pipefail
@@ -89,45 +81,25 @@ jobs:
           rm -f "$BASE_DMG"
           ls -l ./*.dmg
 
-      - name: Unpack the APFS partition out of the dmg
+      - name: Extract the recovery volume (7z reads the dmg's APFS directly)
         run: |
           set -euo pipefail
           cd "$WORK"
           DMG=$(ls ./*.dmg | head -1)
-          dmg2img -i "$DMG" -o disk.img
-          ls -l disk.img
-          # GPT: first partition's start (512-byte sectors) and size
-          sfdisk -d disk.img > /tmp/sfdisk.txt
-          head -20 /tmp/sfdisk.txt
-          python3 - > /tmp/part.txt <<'PY'
-          import re
-          m = re.search(r'start=\s*(\d+),\s*size=\s*(\d+)', open('/tmp/sfdisk.txt').read())
-          print(m.group(1), m.group(2))
-          PY
-          read -r START SIZE < /tmp/part.txt
-          [ -n "$START" ] && [ -n "$SIZE" ] || { echo "no GPT partition"; exit 1; }
-          echo "APFS partition at sector $START, $SIZE sectors"
-          dd if=disk.img of=apfs.img bs=512 skip="$START" count="$SIZE" status=none
-          rm -f disk.img
-          ls -l apfs.img
-          od -A d -c -j 32 -N 4 apfs.img
-
-      - name: Mount the recovery volume (APFS, read-only)
-        run: |
-          set -euo pipefail
-          cd "$WORK"
-          sudo mkdir -p /mnt/basesys
-          sudo apfs-fuse apfs.img /mnt/basesys || sudo apfs-fuse -o allow_other apfs.img /mnt/basesys
-          echo "== volume =="
-          df -h /mnt/basesys
-          ls /mnt/basesys
+          echo "dmg: $DMG"
+          mkdir -p basetree
+          # Verified locally: 7z 26.x descends into the dmg, its GPT and the APFS volume, keeps symlinks.
+          # The tree is 2.6 GB with /sbin/launchd, /usr/lib/dyld and the 978 MB dyld cache.
+          7z x -y "$DMG" -o"$WORK/basetree" >/tmp/7z.log 2>&1 || { tail -60 /tmp/7z.log; exit 1; }
+          du -sh "$WORK/basetree"
+          ls "$WORK/basetree"
           python3 - <<'PY'
           import plistlib
-          d = plistlib.load(open('/mnt/basesys/System/Library/CoreServices/SystemVersion.plist', 'rb'))
+          d = plistlib.load(open('/mnt/macos-build/basetree/System/Library/CoreServices/SystemVersion.plist', 'rb'))
           print('SystemVersion:', d['ProductName'], d['ProductVersion'], d['ProductBuildVersion'])
           assert d['ProductBuildVersion'] == '24D60', d
           PY
-          ls -l /mnt/basesys/System/Library/dyld/
+          ls -l "$WORK/basetree/System/Library/dyld/"
 
       - name: Create and populate the HFS+ root image
         run: |
@@ -140,7 +112,7 @@ jobs:
           RDEV=$(sudo losetup --find --show "$IMG")
           echo "RDEV=$RDEV" >> "$GITHUB_ENV"
           sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
-          sudo rsync -aHAX --numeric-ids --info=progress2 /mnt/basesys/ /mnt/macosroot/ | tail -5
+          sudo rsync -aHAX --numeric-ids --info=progress2 "$WORK/basetree/" /mnt/macosroot/ | tail -5
           echo "== tree =="
           sudo du -sh /mnt/macosroot
           ls /mnt/macosroot
@@ -190,7 +162,6 @@ jobs:
             /mnt/macosroot/Library /mnt/macosroot/private /mnt/macosroot/Applications || true
           sync
           sudo umount /mnt/macosroot
-          sudo fusermount3 -u /mnt/basesys || sudo umount /mnt/basesys || true
           sudo losetup -d "$RDEV" || true
           fsck.hfsplus -f -n "$WORK/macos15-recovery.img" 2>&1 | tail -5
           ls -l "$WORK/macos15-recovery.img"
