@@ -1,25 +1,30 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1089,6 +1089,24 @@
+@@ -1089,6 +1089,29 @@
  	uint32_t                   instr     = 0;
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
 +
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +	/*
-+	 * SWEET diagnostic: on a CPU without PAuth a PAC word (or an unemulated
-+	 * ARMv8.3 instruction) reaches userspace as an undefined instruction. The
-+	 * normal console is muted past early boot, so panic for the first few:
-+	 * the panic dump is the only channel that still reaches the screen.
++	 * SWEET diagnostic: the usual console is muted past early boot, so the
++	 * panic dump is the only channel that reaches the screen. Dump the four
++	 * words around the pc: the window identifies the image and offset even
++	 * when the faulting address sits under a dyld cache slide.
 +	 */
 +	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
 +		static unsigned sweet_ill_seen;
 +		if (sweet_ill_seen < 2) {
++			uint32_t w0 = 0, w1 = 0, w3 = 0, w4 = 0;
++			vm_offset_t pc = get_saved_state_pc(state);
 +			sweet_ill_seen++;
-+			panic("SWEET SIGILL: pc 0x%llx insn 0x%08x cpsr 0x%x",
-+			    (unsigned long long)get_saved_state_pc(state), instr,
-+			    (unsigned)get_saved_state_cpsr(state));
++			COPYIN(pc - 8, (char *)&w0, sizeof(w0));
++			COPYIN(pc - 4, (char *)&w1, sizeof(w1));
++			COPYIN(pc + 4, (char *)&w3, sizeof(w3));
++			COPYIN(pc + 8, (char *)&w4, sizeof(w4));
++			panic("SWEET SIGILL pc 0x%llx insn 0x%08x w_m2 0x%08x w_m1 0x%08x w_p1 0x%08x w_p2 0x%08x",
++			    (unsigned long long)pc, instr, w0, w1, w3, w4);
 +		}
 +	}
 +#endif
