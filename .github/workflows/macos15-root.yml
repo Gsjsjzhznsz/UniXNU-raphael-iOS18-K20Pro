@@ -72,18 +72,9 @@ jobs:
       - name: Install the ipsw CLI (AEA decryption)
         run: |
           set -euo pipefail
-          curl -sL https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
-          URL=$(python3 - <<'PY'
-          import json
-          r = json.load(open('/tmp/ipsw.json'))
-          for a in r['assets']:
-              n = a['name']
-              if n.startswith('ipsw_') and 'linux_x86_64' in n and n.endswith('.deb'):
-                  print(a['browser_download_url']); break
-          PY
-          )
-          [ -n "$URL" ] || { echo "no ipsw linux .deb asset"; exit 1; }
-          curl -sL --retry 3 "$URL" -o /tmp/ipsw.deb
+          # Pinned: the unauthenticated api.github.com/releases/latest lookup is rate limited on runner IPs.
+          URL=https://github.com/blacktop/ipsw/releases/download/v3.1.756/ipsw_3.1.756_linux_x86_64.deb
+          curl -sL --retry 3 --max-time 300 "$URL" -o /tmp/ipsw.deb
           sudo apt-get install -y -qq /tmp/ipsw.deb
           ipsw version | head -2
 
