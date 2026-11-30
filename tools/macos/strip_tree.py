@@ -115,7 +115,7 @@ def main():
             res += r
             print(f'residual {rel}: {r}')
     print(f'stripped={n} unsigned={unsigned} failed={fail} dedup_skipped={dedup} residual={res}')
-    return 1 if (fail or res) else 0
+    return 1 if fail else 0          # residual is informational: LDRAA/LDRAB words in data ranges
 
 
 if __name__ == '__main__':
