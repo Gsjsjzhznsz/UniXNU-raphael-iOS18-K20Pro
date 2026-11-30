@@ -145,6 +145,8 @@ jobs:
       - name: Add the bring-up job (prints to /dev/console once launchd runs)
         run: |
           set -euo pipefail
+          # The recovery tree has no /Library (nothing installs there): create it before the daemon.
+          sudo mkdir -p /mnt/macosroot/Library/LaunchDaemons
           sudo tee /mnt/macosroot/Library/LaunchDaemons/com.unixnu.macosbringup.plist >/dev/null <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
