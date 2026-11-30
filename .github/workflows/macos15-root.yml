@@ -105,10 +105,16 @@ jobs:
           DMG=$(ls ./*.dmg | head -1)
           dmg2img -i "$DMG" -o disk.img
           ls -l disk.img
-          # GPT: take the first partition's start (512-byte sectors) and size
-          set -- $(sfdisk -d disk.img | sed -nE 's#^/.*img[0-9]+ *: start= *([0-9]+), size= *([0-9]+).*#\1 \2#p' | head -1)
-          START=${1:-}; SIZE=${2:-}
-          [ -n "$START" ] && [ -n "$SIZE" ] || { echo "no GPT partition"; sfdisk -d disk.img | head; exit 1; }
+          # GPT: first partition's start (512-byte sectors) and size
+          sfdisk -d disk.img > /tmp/sfdisk.txt
+          head -20 /tmp/sfdisk.txt
+          python3 - > /tmp/part.txt <<'PY'
+          import re
+          m = re.search(r'start=\s*(\d+),\s*size=\s*(\d+)', open('/tmp/sfdisk.txt').read())
+          print(m.group(1), m.group(2))
+          PY
+          read -r START SIZE < /tmp/part.txt
+          [ -n "$START" ] && [ -n "$SIZE" ] || { echo "no GPT partition"; exit 1; }
           echo "APFS partition at sector $START, $SIZE sectors"
           dd if=disk.img of=apfs.img bs=512 skip="$START" count="$SIZE" status=none
           rm -f disk.img
