@@ -57,8 +57,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3 curl hfsprogs util-linux zstd dmg2img p7zip-full rsync \
-            cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 pkg-config fdisk
+          # dmg2img/apfs-fuse are not used any more: 7z reads the dmg's APFS volume directly.
+          PKGS="python3 curl hfsprogs util-linux zstd p7zip-full rsync fdisk"
+          sudo apt-get install -y -qq --no-install-recommends $PKGS || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends $PKGS
+          }
           sudo modprobe hfsplus && grep hfsplus /proc/filesystems
 
       - name: Install the ipsw CLI (AEA decryption)
