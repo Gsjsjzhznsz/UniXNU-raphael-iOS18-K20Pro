@@ -1,0 +1,223 @@
+name: macOS 15.3 recovery root (HFS)
+
+# Builds an HFS+ root image from the macOS 15.3 (24D60) recovery volume (BaseSystem), the macOS
+# userland whose kernel is this repository's xnu-11215.81.4 (macOS 15.3 = Darwin 24.3.0).
+#
+# Facts verified on 2026-11-30 from the IPSW member 022-18354-074.dmg.aea (822 MB, AEA):
+#   * it decrypts to a 2.52 GB raw image: GPT + one APFS container (NXSB at 0x4420), one volume
+#   * SystemVersion.plist: macOS 15.3 / 24D60; /sbin/launchd, /usr/lib/dyld, 978 MB dyld cache
+#   * every Mach-O is arm64e -> pacstrip.py rewrites it for a CPU without pointer authentication
+# The recovery volume is not sealed, so no SSV/APFS boot path is needed for it: HFS + the kernel's
+# built-in HFS driver (patch 0026) is enough. The full macOS system volume is a later stage.
+#
+# Host: ubuntu (passwordless sudo) because the build mounts loop devices, like ios18-root.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: Root image size passed to mkfs
+        required: false
+        default: "6g"
+      strip_cache:
+        description: Also PAC-strip the 978 MB dyld shared cache (slow)
+        required: false
+        default: "false"
+      jobs:
+        description: Parallel jobs (empty = nproc)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos15-root-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IPSW_URL: https://updates.cdn-apple.com/2025WinterFCS/fullrestores/072-08269/7CAAB9F7-E970-428D-8764-4CD7BCD105CD/UniversalMac_15.3_24D60_Restore.ipsw
+  BASE_DMG: 022-18354-074.dmg.aea
+
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Big disk for the build tree
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/macos-build && sudo chown "$USER" /mnt/macos-build
+          echo "WORK=/mnt/macos-build" >> "$GITHUB_ENV"
+
+      - name: Host packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 curl hfsprogs util-linux zstd dmg2img p7zip-full rsync \
+            cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 pkg-config fdisk
+          sudo modprobe hfsplus && grep hfsplus /proc/filesystems
+
+      - name: Build apfs-fuse (reads the recovery APFS volume)
+        run: |
+          set -euo pipefail
+          git clone -q --recursive https://github.com/sgan81/apfs-fuse /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/tmp/apfs-cmake.log
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/tmp/apfs-make.log 2>&1 || { tail -40 /tmp/apfs-make.log; exit 1; }
+          sudo install /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/
+
+      - name: Install the ipsw CLI (AEA decryption)
+        run: |
+          set -euo pipefail
+          curl -sL https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
+          URL=$(python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/ipsw.json'))
+          for a in r['assets']:
+              n = a['name']
+              if n.startswith('ipsw_') and 'linux_x86_64' in n and n.endswith('.deb'):
+                  print(a['browser_download_url']); break
+          PY
+          )
+          [ -n "$URL" ] || { echo "no ipsw linux .deb asset"; exit 1; }
+          curl -sL --retry 3 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+          ipsw version | head -2
+
+      - name: Fetch and decrypt BaseSystem (822 MB of the 15.4 GiB IPSW)
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" "=$BASE_DMG" .
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" '=BuildManifest.plist' . >/dev/null
+          ls -l "$BASE_DMG"
+          ipsw fw aea "$BASE_DMG" -o .
+          rm -f "$BASE_DMG"
+          ls -l ./*.dmg
+
+      - name: Unpack the APFS partition out of the dmg
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          DMG=$(ls ./*.dmg | head -1)
+          dmg2img -i "$DMG" -o disk.img
+          ls -l disk.img
+          # GPT: take the first partition's start (512-byte sectors) and size
+          set -- $(sfdisk -d disk.img | sed -nE 's#^/.*img[0-9]+ *: start= *([0-9]+), size= *([0-9]+).*#\1 \2#p' | head -1)
+          START=${1:-}; SIZE=${2:-}
+          [ -n "$START" ] && [ -n "$SIZE" ] || { echo "no GPT partition"; sfdisk -d disk.img | head; exit 1; }
+          echo "APFS partition at sector $START, $SIZE sectors"
+          dd if=disk.img of=apfs.img bs=512 skip="$START" count="$SIZE" status=none
+          rm -f disk.img
+          ls -l apfs.img
+          od -A d -c -j 32 -N 4 apfs.img
+
+      - name: Mount the recovery volume (APFS, read-only)
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          sudo mkdir -p /mnt/basesys
+          sudo apfs-fuse apfs.img /mnt/basesys || sudo apfs-fuse -o allow_other apfs.img /mnt/basesys
+          echo "== volume =="
+          df -h /mnt/basesys
+          ls /mnt/basesys
+          python3 - <<'PY'
+          import plistlib
+          d = plistlib.load(open('/mnt/basesys/System/Library/CoreServices/SystemVersion.plist', 'rb'))
+          print('SystemVersion:', d['ProductName'], d['ProductVersion'], d['ProductBuildVersion'])
+          assert d['ProductBuildVersion'] == '24D60', d
+          PY
+          ls -l /mnt/basesys/System/Library/dyld/
+
+      - name: Create and populate the HFS+ root image
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          IMG="$WORK/macos15-recovery.img"
+          truncate -s "${{ inputs.size }}" "$IMG"
+          mkfs.hfsplus -v MACOSRX -s "$IMG"      # case-sensitive HFSX, like the iOS 18 root
+          sudo mkdir -p /mnt/macosroot
+          RDEV=$(sudo losetup --find --show "$IMG")
+          echo "RDEV=$RDEV" >> "$GITHUB_ENV"
+          sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
+          sudo rsync -aHAX --numeric-ids --info=progress2 /mnt/basesys/ /mnt/macosroot/ | tail -5
+          echo "== tree =="
+          sudo du -sh /mnt/macosroot
+          ls /mnt/macosroot
+
+      - name: Add the bring-up job (prints to /dev/console once launchd runs)
+        run: |
+          set -euo pipefail
+          sudo tee /mnt/macosroot/Library/LaunchDaemons/com.unixnu.macosbringup.plist >/dev/null <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.macosbringup</string>
+            <key>ProgramArguments</key><array>
+              <string>/bin/sh</string><string>-c</string>
+              <string>echo UNI-MACOS-BRINGUP-OK; /usr/bin/sw_vers; /bin/ls /System/Library/CoreServices | head</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          PLIST
+          sudo chown 0:0 /mnt/macosroot/Library/LaunchDaemons/com.unixnu.macosbringup.plist
+          sudo chmod 644 /mnt/macosroot/Library/LaunchDaemons/com.unixnu.macosbringup.plist
+          sudo mkdir -p /mnt/macosroot/private/var/root/.ssh
+
+      - name: PAC-strip the arm64e userland
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          # strip_tree.py walks the tree, calls pacstrip.sign() in one process (ldid is fetched + pinned
+          # by jailbreak.host_ldid on first use) and keeps identifiers/entitlements.
+          sudo -E env HOME="$HOME" python3 tools/macos/strip_tree.py /mnt/macosroot 2>&1 | tail -15
+          sudo -E env HOME="$HOME" python3 tools/renegade/pacstrip.py --scan /mnt/macosroot/usr/lib/dyld | tail -3
+
+      - name: 'Optional: PAC-strip the dyld shared cache'
+        if: inputs.strip_cache == 'true'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux bash tools/renegade/renegade cache \
+            /mnt/macosroot/System/Library/dyld 2>&1 | tail -20
+
+      - name: Fix owners, unmount, fsck
+        run: |
+          set -euo pipefail
+          sudo chown -R 0:0 /mnt/macosroot/System /mnt/macosroot/usr /mnt/macosroot/bin /mnt/macosroot/sbin \
+            /mnt/macosroot/Library /mnt/macosroot/private /mnt/macosroot/Applications || true
+          sync
+          sudo umount /mnt/macosroot
+          sudo fusermount3 -u /mnt/basesys || sudo umount /mnt/basesys || true
+          sudo losetup -d "$RDEV" || true
+          fsck.hfsplus -f -n "$WORK/macos15-recovery.img" 2>&1 | tail -5
+          ls -l "$WORK/macos15-recovery.img"
+          sha256sum "$WORK/macos15-recovery.img"
+
+      - name: Compress and split for the artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upload
+          IMG="$WORK/macos15-recovery.img"
+          [ -f "$IMG" ] || { echo "no image"; exit 1; }
+          zstd -q -T0 -6 "$IMG" -o /tmp/upload/macos15-recovery.img.zst
+          cd /tmp/upload
+          split -b 1800M macos15-recovery.img.zst macos15-recovery.img.zst.part-
+          rm -f macos15-recovery.img.zst
+          ls -l
+          sha256sum ./*
+
+      - name: Upload the root image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos15-recovery-root
+          path: /tmp/upload/*
+          if-no-files-found: warn
+          compression-level: 0
