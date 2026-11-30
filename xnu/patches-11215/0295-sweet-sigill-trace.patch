@@ -1,0 +1,28 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1089,6 +1089,24 @@
+ 	uint32_t                   instr     = 0;
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * SWEET diagnostic: on a CPU without PAuth a PAC word (or an unemulated
++	 * ARMv8.3 instruction) reaches userspace as an undefined instruction. Log
++	 * the pc and the word so the offending image/offset can be identified;
++	 * the first few only, a crashing process can loop on the same site.
++	 */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		static unsigned sweet_ill_seen;
++		if (sweet_ill_seen < 4) {
++			sweet_ill_seen++;
++			printf("SWEET SIGILL: pc 0x%llx insn 0x%08x cpsr 0x%x\n",
++			    (unsigned long long)get_saved_state_pc(state), instr,
++			    (unsigned)get_saved_state_cpsr(state));
++		}
++	}
++#endif
+ 
+ #if CONFIG_DTRACE
+ 
