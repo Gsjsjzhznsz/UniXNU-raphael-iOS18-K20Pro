@@ -97,3 +97,15 @@ M1 是"能不能成"的判据；M1 过了，剩下都是驱动工程量。
   `sudo chown -R Harness:Users /vol3/1000/项目/hackios`。
 - CI 需要把 workflow 推到仓库（当前未提交，等确认）。
 - 上机需要手机（当前未连接）。
+
+## 7. M0 产物（2026-11-30 19:47，CI run 46412332933）
+
+- 镜像：`macos15-recovery.img`，6 GiB HFSX（case-sensitive）卷 `MACOSRX`
+- sha256 `e4f99f88f4ff204078431cec53dc990060e669b0a36056a71d5b77d06d98e57d`
+- 内容：2.6 GB macOS 15.3 恢复系统树 + `Library/LaunchDaemons/com.unixnu.macosbringup.plist`
+- PAC：`stripped=985 unsigned=6 failed=0`（6 个 kext 只改写不重签：ldid 拒绝 MH_KEXT_BUNDLE）
+- CI `fsck.hfsplus` 报 OK；本机 Debian 的 fsck 报 `HasFolderCount flag needs to be set`（Linux 写入 HFS 的
+  已知装饰性问题，内核挂载不受影响，renegade 的 `hfsroot_owners.py` 可以后补）
+- artifact：`macos15-recovery-root`，846,656,403 B，zstd 单块
+
+内核：CI run 46409552849（xnu.yml, 15.3 / DEVELOPMENT / SWEET）产物 `xnu-kernel`（68 MB）。
