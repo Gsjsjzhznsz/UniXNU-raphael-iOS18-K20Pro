@@ -119,6 +119,17 @@ jobs:
               os.symlink(target, dst)
               n += 1
           print('recreated', n, 'symlinks')
+          fixed = 0
+          for dp, dns, fns in os.walk(root):
+              for fn in dns + fns:
+                  p = os.path.join(dp, fn)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if t.startswith(root + '/'):
+                          os.unlink(p)
+                          os.symlink(t[len(root):], p)
+                          fixed += 1
+          print('stripped host prefix from', fixed, 'symlinks')
           bad = []
           for dp, dns, fns in os.walk(root):
               for fn in dns + fns:
