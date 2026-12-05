@@ -22,7 +22,7 @@ on:
       strip_cache:
         description: Also PAC-strip the 978 MB dyld shared cache (slow)
         required: false
-        default: "false"
+        default: "true"
       jobs:
         description: Parallel jobs (empty = nproc)
         required: false
@@ -110,6 +110,8 @@ jobs:
               if '|' not in line:
                   continue
               path, target = line.split('|', 1)
+              if target.startswith(root + '/'):
+                  target = target[len(root):]
               dst = os.path.join(root, path)
               os.makedirs(os.path.dirname(dst), exist_ok=True)
               if os.path.lexists(dst):
@@ -117,6 +119,15 @@ jobs:
               os.symlink(target, dst)
               n += 1
           print('recreated', n, 'symlinks')
+          bad = []
+          for dp, dns, fns in os.walk(root):
+              for fn in dns + fns:
+                  p = os.path.join(dp, fn)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if 'basetree' in t or 'macos-build' in t:
+                          bad.append((p, t))
+          assert not bad, f'broken host-prefixed symlinks: {bad[:5]}'
           PY
           du -sh "$WORK/basetree"
           ls "$WORK/basetree"
@@ -142,38 +153,62 @@ jobs:
           echo "RDEV=$RDEV" >> "$GITHUB_ENV"
           sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
           sudo rsync -aHAX --numeric-ids --info=progress2 "$WORK/basetree/" /mnt/macosroot/ | tail -5
+          # Single-volume HFS root has no separate APFS Data mount or kernel tmpfs: pre-populate
+          # /System/Volumes/Data from Templates/Data so /private, /etc, /var, /tmp, /Library and
+          # /var/db/dslocal/nodes exist at first launchd exec.
+          sudo rsync -aHAX --numeric-ids "$WORK/basetree/System/Library/Templates/Data/" /mnt/macosroot/System/Volumes/Data/
+          D=/mnt/macosroot/System/Volumes/Data
+          sudo mkdir -p "$D/private/var/log/dm" "$D/private/var/tmp/RecoveryTemp" \
+            "$D/private/var/tmp/InstallerCookies" "$D/private/var/tmp/OSISPredicateUpdateProductTemp" \
+            "$D/private/var/root/Library/Keychains" "$D/private/var/root/Library/Containers" \
+            "$D/private/var/db/mds" "$D/Library/LaunchDaemons"
+          sudo chmod 1777 "$D/private/tmp" "$D/private/var/tmp" "$D/private/var/db/mds"
+          test -f /mnt/macosroot/private/var/db/dslocal/nodes/Default/users/_distnote.plist
+          test -f /mnt/macosroot/private/etc/passwd
+          # Keep root writable (rootrw=1) and avoid mount_tmpfs over pre-populated Data.
+          if [ -f "$D/private/etc/rc.cdrom.sh" ]; then
+            sudo sed -i 's/^mount -u -o ro \//# mount -u -o ro \/ (kept rw for HFS root)/' "$D/private/etc/rc.cdrom.sh"
+          fi
+          if [ -f /mnt/macosroot/usr/libexec/rc.temporaryDataVolume.sh ]; then
+            sudo python3 - <<'PY'
+          p = '/mnt/macosroot/usr/libexec/rc.temporaryDataVolume.sh'
+          s = open(p).read()
+          guard = '#!/bin/sh\nif [ -d /System/Volumes/Data/private/var/db/dslocal/nodes ]; then\n  mkdir -p /var/run /var/tmp /var/log/dm\n  /usr/libexec/bs-data-tasks || true\n  exit 0\nfi\n'
+          if s.startswith('#!/bin/sh\n'):
+              s = guard + s[len('#!/bin/sh\n'):]
+              open(p, 'w').write(s)
+          PY
+          fi
           echo "== tree =="
           sudo du -sh /mnt/macosroot
           ls /mnt/macosroot
 
       - name: 'Add the bring-up job (best effort: prints to /dev/console once launchd runs)'
         run: |
-          set -uo pipefail
+          set -euo pipefail
           M=/mnt/macosroot
-          # /Library exists in the recovery tree but as a symlink (7z kept it); mkdir -p refuses that.
-          if [ -L "$M/Library" ] || { [ -e "$M/Library" ] && [ ! -d "$M/Library" ]; }; then
-            sudo rm -f "$M/Library"
-          fi
-          if ! sudo mkdir -p "$M/Library/LaunchDaemons"; then
-            echo "WARN: cannot create /Library/LaunchDaemons; the image continues without the bring-up job"
-            exit 0
-          fi
-          sudo tee "$M/Library/LaunchDaemons/com.unixnu.macosbringup.plist" >/dev/null <<'PLIST' || exit 0
+          # BaseSystem launchd scans /System/Library/LaunchDaemons (not /Library/LaunchDaemons).
+          sudo mkdir -p "$M/System/Library/LaunchDaemons" "$M/System/Volumes/Data/Library/LaunchDaemons"
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" >/dev/null <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>Label</key><string>com.unixnu.macosbringup</string>
             <key>ProgramArguments</key><array>
               <string>/bin/sh</string><string>-c</string>
-              <string>echo UNI-MACOS-BRINGUP-OK; /usr/bin/sw_vers; /bin/ls /System/Library/CoreServices | head</string>
+              <string>echo UNI-MACOS-BRINGUP-OK; /usr/bin/uname -a; /usr/bin/sw_vers; /bin/ps aux | /usr/bin/head -n 15</string>
             </array>
             <key>RunAtLoad</key><true/>
             <key>StandardOutPath</key><string>/dev/console</string>
             <key>StandardErrorPath</key><string>/dev/console</string>
           </dict></plist>
           PLIST
-          sudo chown 0:0 "$M/Library/LaunchDaemons/com.unixnu.macosbringup.plist" || true
-          sudo chmod 644 "$M/Library/LaunchDaemons/com.unixnu.macosbringup.plist" || true
+          sudo cp "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo chown 0:0 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
           echo "bring-up job installed"
 
       - name: PAC-strip the arm64e userland
