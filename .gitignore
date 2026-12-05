@@ -5,6 +5,7 @@ guacamole-ref/
 build-tree/
 out/
 .cache/
+research/
 
 # Generated / user-supplied binary inputs (kept out of git on purpose)
 inputs/
