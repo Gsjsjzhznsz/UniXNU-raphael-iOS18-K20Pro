@@ -1,0 +1,875 @@
+diff --git a/iokit/Kernel/arm/SweetIOFramebuffer.cpp b/iokit/Kernel/arm/SweetIOFramebuffer.cpp
+index 90c3340..2b21bbe 100644
+--- a/iokit/Kernel/arm/SweetIOFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetIOFramebuffer.cpp
+@@ -29,6 +29,7 @@
+ #include <string.h>
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ struct SweetIOGPoint {
+ 	int16_t x;
+@@ -384,10 +385,7 @@ SweetIOFramebuffer::pauseConsole(void)
+ 	fConsolePaused = true;
+ 	PE_parse_boot_argn("sweetfb_keepconsole", &keep, sizeof(keep));
+ 	if (keep == 0) {
+-		PE_Video v;
+-		bzero(&v, sizeof(v));
+-		PE_current_console(&v);
+-		PE_initialize_console(&v, kPEDisableScreen);
++		sweet_console_muted = 1;
+ 		IOLog("SWEET IOFB: paused kernel video console for WindowServer\n");
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 8eca04a..efba579 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -46,6 +46,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include "../../../bsd/dev/sweet_board.h"
+@@ -63,17 +64,26 @@ enum {
+ 	kSweetSurfaceSetPurgeable       = 20,
+ 	kSweetSurfaceSetBulkAttachments = 27,
+ 	kSweetSurfaceLimits             = 13,
+-	kSweetSurfaceLookupFromPort     = 34,
+-	kSweetSurfaceCreatePort         = 35,
++	kSweetSurfaceLookupFromPort            = 34,
++	kSweetSurfaceCreatePort                = 35,
++	kSweetSurfaceGraphicsCommPage          = 32,
++	kSweetSurfaceSharedEventCreate         = 36,
++	kSweetSurfaceSharedEventLookup         = 38,
++	kSweetSurfaceSharedEventNotify         = 39,
++	kSweetSurfaceSharedEventAddListener    = 40,
++	kSweetSurfaceSharedEventRemoveListener = 41,
++	kSweetSurfaceClientSignalEvent         = 42,
+ };
+ 
+ enum {
+-	kSweetSurfaceTrapIncrementUse   = 0,
+-	kSweetSurfaceTrapDecrementUse   = 1,
+-	kSweetSurfaceTrapLock           = 2,
+-	kSweetSurfaceTrapUnlock         = 3,
+-	kSweetSurfaceTrapRelease        = 4,
+-	kSweetSurfaceTrapReleaseFailed  = 5,
++	kSweetSurfaceTrapIncrementUse          = 0,
++	kSweetSurfaceTrapDecrementUse          = 1,
++	kSweetSurfaceTrapLock                  = 2,
++	kSweetSurfaceTrapUnlock                = 3,
++	kSweetSurfaceTrapRelease               = 4,
++	kSweetSurfaceTrapReleaseFailed         = 5,
++	kSweetSurfaceTrapSharedEventWait       = 6,
++	kSweetSurfaceTrapSharedEventSignal     = 7,
+ };
+ 
+ #define SWEET_SURFACE_RESULT_SIZE       0xc68   /* iOS 18: 0x88 header + 20 planes * 0x98 */
+@@ -792,13 +802,336 @@ IOCoreSurfaceRoot::start(IOService *provider)
+ 	return true;
+ }
+ 
++class IOSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(IOSurfaceRoot);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceRoot, IOService);
++
++bool
++IOSurfaceRoot::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	sweet_surface_init_lock();
++	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
++	registerService();
++	IOLog("SWEET SURF: IOSurfaceRoot registered\n");
++	return true;
++}
++
++static IOBufferMemoryDescriptor *sweet_comm_page;
++static uint64_t sweet_shared_event_next_trace = 1;
++
++class SweetSharedEventListener : public OSObject {
++	OSDeclareDefaultStructors(SweetSharedEventListener);
++
++public:
++	uint64_t           key;
++	IOLock            *lock;
++	OSAsyncReference64 asyncRef;
++	bool               hasRef;
++	bool               dead;
++
++	bool initWithAsync(uint64_t listenerKey, const io_user_reference_t *ref, uint32_t refCount);
++	bool isDead(void);
++	void send(uint64_t blockPtr, uint64_t eventObj, uint64_t sigVal);
++	void invalidate(void);
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetSharedEventListener, OSObject);
++
++bool
++SweetSharedEventListener::initWithAsync(uint64_t listenerKey, const io_user_reference_t *ref,
++    uint32_t refCount)
++{
++	key = listenerKey;
++	lock = NULL;
++	hasRef = false;
++	dead = false;
++	bzero(asyncRef, sizeof(asyncRef));
++	if (!OSObject::init()) {
++		return false;
++	}
++	lock = IOLockAlloc();
++	if (lock == NULL) {
++		return false;
++	}
++	uint32_t maxCopy = refCount < (uint32_t)kOSAsyncRef64Count ? refCount : (uint32_t)kOSAsyncRef64Count;
++	for (uint32_t i = 0; i < maxCopy; i++) {
++		asyncRef[i] = ref[i];
++	}
++	hasRef = true;
++	return true;
++}
++
++bool
++SweetSharedEventListener::isDead(void)
++{
++	return __atomic_load_n(&dead, __ATOMIC_ACQUIRE);
++}
++
++void
++SweetSharedEventListener::invalidate(void)
++{
++	OSAsyncReference64 refCopy;
++	bool hadRef = false;
++
++	bzero(refCopy, sizeof(refCopy));
++	if (lock != NULL) {
++		IOLockLock(lock);
++		__atomic_store_n(&dead, true, __ATOMIC_RELEASE);
++		if (hasRef) {
++			memcpy(refCopy, asyncRef, sizeof(refCopy));
++			bzero(asyncRef, sizeof(asyncRef));
++			hasRef = false;
++			hadRef = true;
++		}
++		IOLockUnlock(lock);
++	} else {
++		__atomic_store_n(&dead, true, __ATOMIC_RELEASE);
++	}
++	if (hadRef) {
++		IOUserClient::releaseAsyncReference64(refCopy);
++	}
++}
++
++void
++SweetSharedEventListener::free(void)
++{
++	invalidate();
++	if (lock != NULL) {
++		IOLockFree(lock);
++		lock = NULL;
++	}
++	OSObject::free();
++}
++
++class SweetSharedEventWaiter : public OSObject {
++	OSDeclareDefaultStructors(SweetSharedEventWaiter);
++
++public:
++	SweetSharedEventListener *listener;
++	uint64_t                  eventObj;
++	uint64_t                  blockPtr;
++	uint64_t                  waitVal;
++
++	bool init(void) APPLE_KEXT_OVERRIDE { listener = NULL; return OSObject::init(); }
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetSharedEventWaiter, OSObject);
++
++void
++SweetSharedEventWaiter::free(void)
++{
++	OSSafeReleaseNULL(listener);
++	OSObject::free();
++}
++
++class SweetSharedEvent : public OSObject {
++	OSDeclareDefaultStructors(SweetSharedEvent);
++
++public:
++	IOLock                   *lock;
++	IOBufferMemoryDescriptor *page;
++	OSArray                  *waiters;
++	uint64_t                  value;
++	uint64_t                  traceID;
++	uint64_t                  options;
++
++	bool initWithOptions(uint64_t opts);
++	void signal(uint64_t newVal);
++	IOReturn addWaiter(SweetSharedEventListener *listener, uint64_t eventObj,
++	    uint64_t blockPtr, uint64_t waitVal);
++	IOReturn waitForValue(uint64_t waitVal, uint64_t timeoutMs);
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetSharedEvent, OSObject);
++
++bool
++SweetSharedEvent::initWithOptions(uint64_t opts)
++{
++	lock = NULL;
++	page = NULL;
++	waiters = NULL;
++	value = 0;
++	traceID = 0;
++	options = opts;
++	if (!OSObject::init()) {
++		return false;
++	}
++	lock = IOLockAlloc();
++	waiters = OSArray::withCapacity(4);
++	page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (lock == NULL || waiters == NULL || page == NULL) {
++		return false;
++	}
++	bzero(page->getBytesNoCopy(), page_size);
++	traceID = (uint64_t)OSAddAtomic64(1, (volatile SInt64 *)&sweet_shared_event_next_trace);
++	return true;
++}
++
++void
++SweetSharedEvent::signal(uint64_t newVal)
++{
++	bool firstPass = true;
++
++	for (;;) {
++		SweetSharedEventWaiter *batch[16];
++		uint32_t batchCount = 0;
++		bool more = false;
++		uint64_t curVal = newVal;
++
++		IOLockLock(lock);
++		if (firstPass) {
++			value = newVal;
++			__atomic_store_n((volatile uint64_t *)page->getBytesNoCopy(), newVal, __ATOMIC_RELEASE);
++			IOLockWakeup(lock, &value, false);
++			firstPass = false;
++		}
++		curVal = value;
++		if (waiters != NULL) {
++			for (unsigned int i = waiters->getCount(); i > 0; i--) {
++				SweetSharedEventWaiter *w = (SweetSharedEventWaiter *)waiters->getObject(i - 1);
++				if (w->listener == NULL || w->listener->isDead()) {
++					waiters->removeObject(i - 1);
++					continue;
++				}
++				if (w->waitVal <= curVal) {
++					if (batchCount < 16) {
++						w->retain();
++						batch[batchCount++] = w;
++						waiters->removeObject(i - 1);
++					} else {
++						more = true;
++						break;
++					}
++				}
++			}
++		}
++		IOLockUnlock(lock);
++
++		for (uint32_t j = 0; j < batchCount; j++) {
++			batch[j]->listener->send(batch[j]->blockPtr, batch[j]->eventObj, curVal);
++			batch[j]->release();
++		}
++		if (!more) {
++			break;
++		}
++	}
++}
++
++IOReturn
++SweetSharedEvent::addWaiter(SweetSharedEventListener *listener, uint64_t eventObj,
++    uint64_t blockPtr, uint64_t waitVal)
++{
++	SweetSharedEventWaiter *w = OSTypeAlloc(SweetSharedEventWaiter);
++	if (w == NULL || !w->init()) {
++		OSSafeReleaseNULL(w);
++		return kIOReturnNoMemory;
++	}
++
++	IOLockLock(lock);
++	if (value >= waitVal) {
++		uint64_t cur = value;
++		IOLockUnlock(lock);
++		w->release();
++		listener->send(blockPtr, eventObj, cur);
++		return kIOReturnSuccess;
++	}
++	listener->retain();
++	w->listener = listener;
++	w->eventObj = eventObj;
++	w->blockPtr = blockPtr;
++	w->waitVal = waitVal;
++	bool ok = waiters != NULL && waiters->setObject(w);
++	IOLockUnlock(lock);
++	w->release();
++	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++IOReturn
++SweetSharedEvent::waitForValue(uint64_t waitVal, uint64_t timeoutMs)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	IOLockLock(lock);
++	while (value < waitVal) {
++		if (timeoutMs == 0) {
++			ret = kIOReturnTimeout;
++			break;
++		}
++		uint32_t ms = timeoutMs > 60000ULL ? 60000U : (uint32_t)timeoutMs;
++		AbsoluteTime deadline = 0;
++		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++		int wr = IOLockSleepDeadline(lock, &value, deadline, THREAD_ABORTSAFE);
++		if (value >= waitVal) {
++			break;
++		}
++		if (wr == THREAD_TIMED_OUT) {
++			ret = kIOReturnTimeout;
++			break;
++		}
++		if (wr == THREAD_INTERRUPTED) {
++			ret = kIOReturnAborted;
++			break;
++		}
++	}
++	IOLockUnlock(lock);
++	return ret;
++}
++
++void
++SweetSharedEvent::free(void)
++{
++	OSSafeReleaseNULL(waiters);
++	OSSafeReleaseNULL(page);
++	if (lock != NULL) {
++		IOLockFree(lock);
++		lock = NULL;
++	}
++	OSObject::free();
++}
++
++class SweetSharedEventMap : public OSObject {
++	OSDeclareDefaultStructors(SweetSharedEventMap);
++
++public:
++	SweetSharedEvent *event;
++	IOMemoryMap      *map;
++
++	bool init(void) APPLE_KEXT_OVERRIDE { event = NULL; map = NULL; return OSObject::init(); }
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetSharedEventMap, OSObject);
++
++void
++SweetSharedEventMap::free(void)
++{
++	OSSafeReleaseNULL(map);
++	OSSafeReleaseNULL(event);
++	OSObject::free();
++}
++
+ class IOSurfaceRootUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
+ 
+-	task_t   fTask;
+-	IOLock  *fLock;
+-	OSArray *fRefs;
+-	OSArray *fZombies;      /* state-page mappings of released views, oldest first */
++	task_t       fTask;
++	IOLock      *fLock;
++	OSArray     *fRefs;
++	OSArray     *fZombies;      /* state-page mappings of released views, oldest first */
++	OSArray     *fEventMaps;
++	OSArray     *fListeners;
++	IOMemoryMap *fCommPageMap;
+ 
+ 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index, bool detached = false);
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+@@ -807,8 +1140,16 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn wrapClient(uint32_t selector, IOExternalMethodArguments *args);
+ 	IOReturn valueCall(uint32_t selector, IOExternalMethodArguments *args);
+ 	IOReturn bulkAttachments(IOExternalMethodArguments *args);
++	IOReturn mapSharedEvent(SweetSharedEvent *ev, uint64_t *addrOut);
++	SweetSharedEventListener *copyListener(uint64_t key);
+ 
+ public:
++	static IOReturn sendAsync64(OSAsyncReference64 reference,
++	    IOReturn result, io_user_reference_t args[], UInt32 numArgs)
++	{
++		return IOUserClient::sendAsyncResult64WithOptions(reference, result, args, numArgs, 0);
++	}
++
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -822,11 +1163,31 @@ public:
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+ 	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
++	IOReturn trapSharedEventWait(void *portArg, void *valArg, void *timeoutMsArg, void *, void *, void *);
++	IOReturn trapSharedEventSignal(void *portArg, void *valArg, void *, void *, void *, void *);
+ 	IOReturn dropView(uint32_t id, bool detachedFirst);
+ };
+ 
+ OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
+ 
++void
++SweetSharedEventListener::send(uint64_t blockPtr, uint64_t eventObj, uint64_t sigVal)
++{
++	if (lock == NULL) {
++		return;
++	}
++	IOLockLock(lock);
++	if (!dead && hasRef) {
++		io_user_reference_t outArgs[3] = {
++			(io_user_reference_t)blockPtr,
++			(io_user_reference_t)eventObj,
++			(io_user_reference_t)sigVal,
++		};
++		(void)IOSurfaceRootUserClient::sendAsync64(asyncRef, kIOReturnSuccess, outArgs, 3);
++	}
++	IOLockUnlock(lock);
++}
++
+ static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
+ 
+ static void
+@@ -852,12 +1213,27 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+ 	fLock = IOLockAlloc();
+ 	fRefs = OSArray::withCapacity(16);
+ 	fZombies = OSArray::withCapacity(16);
+-	return fLock != NULL && fRefs != NULL && fZombies != NULL;
++	fEventMaps = OSArray::withCapacity(8);
++	fListeners = OSArray::withCapacity(4);
++	fCommPageMap = NULL;
++	return fLock != NULL && fRefs != NULL && fZombies != NULL &&
++	    fEventMaps != NULL && fListeners != NULL;
+ }
+ 
+ void
+ IOSurfaceRootUserClient::free()
+ {
++	if (fListeners != NULL) {
++		for (unsigned int i = 0; i < fListeners->getCount(); i++) {
++			SweetSharedEventListener *l = (SweetSharedEventListener *)fListeners->getObject(i);
++			if (l != NULL) {
++				l->invalidate();
++			}
++		}
++	}
++	OSSafeReleaseNULL(fListeners);
++	OSSafeReleaseNULL(fEventMaps);
++	OSSafeReleaseNULL(fCommPageMap);
+ 	OSSafeReleaseNULL(fRefs);
+ 	OSSafeReleaseNULL(fZombies);
+ 	if (fLock != NULL) {
+@@ -870,16 +1246,105 @@ IOSurfaceRootUserClient::free()
+ IOReturn
+ IOSurfaceRootUserClient::clientClose(void)
+ {
+-	IOLockLock(fLock);
+-	fRefs->flushCollection();
+-	if (fZombies != NULL) {
+-		fZombies->flushCollection();
++	OSArray *oldListeners = NULL;
++
++	if (fLock != NULL) {
++		IOLockLock(fLock);
++		if (fRefs != NULL) {
++			fRefs->flushCollection();
++		}
++		if (fZombies != NULL) {
++			fZombies->flushCollection();
++		}
++		if (fEventMaps != NULL) {
++			fEventMaps->flushCollection();
++		}
++		OSSafeReleaseNULL(fCommPageMap);
++		if (fListeners != NULL && fListeners->getCount() > 0) {
++			oldListeners = OSArray::withArray(fListeners);
++			fListeners->flushCollection();
++		}
++		IOLockUnlock(fLock);
++	}
++	if (oldListeners != NULL) {
++		for (unsigned int i = 0; i < oldListeners->getCount(); i++) {
++			SweetSharedEventListener *l = (SweetSharedEventListener *)oldListeners->getObject(i);
++			if (l != NULL) {
++				l->invalidate();
++			}
++		}
++		oldListeners->release();
+ 	}
+-	IOLockUnlock(fLock);
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::mapSharedEvent(SweetSharedEvent *ev, uint64_t *addrOut)
++{
++	IOLockLock(fLock);
++	for (unsigned int i = 0; i < fEventMaps->getCount(); i++) {
++		SweetSharedEventMap *em = (SweetSharedEventMap *)fEventMaps->getObject(i);
++		if (em != NULL && em->event == ev && em->map != NULL) {
++			*addrOut = (uint64_t)em->map->getAddress();
++			IOLockUnlock(fLock);
++			return kIOReturnSuccess;
++		}
++	}
++	IOLockUnlock(fLock);
++
++	if (ev->page == NULL) {
++		return kIOReturnBadArgument;
++	}
++	IOMemoryMap *m = ev->page->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++	if (m == NULL) {
++		return kIOReturnVMError;
++	}
++	SweetSharedEventMap *em = OSTypeAlloc(SweetSharedEventMap);
++	if (em == NULL || !em->init()) {
++		OSSafeReleaseNULL(em);
++		m->release();
++		return kIOReturnNoMemory;
++	}
++	ev->retain();
++	em->event = ev;
++	em->map = m;
++
++	IOLockLock(fLock);
++	for (unsigned int i = 0; i < fEventMaps->getCount(); i++) {
++		SweetSharedEventMap *raced = (SweetSharedEventMap *)fEventMaps->getObject(i);
++		if (raced != NULL && raced->event == ev && raced->map != NULL) {
++			*addrOut = (uint64_t)raced->map->getAddress();
++			IOLockUnlock(fLock);
++			em->release();
++			return kIOReturnSuccess;
++		}
++	}
++	bool ok = fEventMaps->setObject(em);
++	*addrOut = (uint64_t)m->getAddress();
++	IOLockUnlock(fLock);
++	em->release();
++	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++SweetSharedEventListener *
++IOSurfaceRootUserClient::copyListener(uint64_t key)
++{
++	SweetSharedEventListener *found = NULL;
++
++	IOLockLock(fLock);
++	for (unsigned int i = 0; i < fListeners->getCount(); i++) {
++		SweetSharedEventListener *l = (SweetSharedEventListener *)fListeners->getObject(i);
++		if (l != NULL && l->key == key && !l->isDead()) {
++			found = l;
++			found->retain();
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	return found;
++}
++
+ /* Lock held. */
+ SweetSurfaceRef *
+ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index, bool detached)
+@@ -1604,6 +2069,195 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case kSweetSurfaceGraphicsCommPage: {
++		if (args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(sweet_surface_lock);
++		if (sweet_comm_page == NULL) {
++			IOBufferMemoryDescriptor *p = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++			if (p != NULL) {
++				bzero(p->getBytesNoCopy(), page_size);
++				sweet_comm_page = p;
++			}
++		}
++		IOBufferMemoryDescriptor *comm = sweet_comm_page;
++		if (comm != NULL) {
++			comm->retain();
++		}
++		IOLockUnlock(sweet_surface_lock);
++		if (comm == NULL) {
++			return kIOReturnNoMemory;
++		}
++		IOLockLock(fLock);
++		if (fCommPageMap == NULL) {
++			fCommPageMap = comm->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++		}
++		uint64_t addr = fCommPageMap != NULL ? (uint64_t)fCommPageMap->getAddress() : 0;
++		IOLockUnlock(fLock);
++		comm->release();
++		if (addr == 0) {
++			return kIOReturnVMError;
++		}
++		args->scalarOutput[0] = addr;
++		args->scalarOutputCount = 1;
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++	case kSweetSurfaceSharedEventCreate: {
++		if (args->scalarOutputCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		SweetSharedEvent *ev = OSTypeAlloc(SweetSharedEvent);
++		uint64_t opts = args->scalarInputCount >= 1 ? args->scalarInput[0] : 0;
++		if (ev == NULL || !ev->initWithOptions(opts)) {
++			OSSafeReleaseNULL(ev);
++			return kIOReturnNoMemory;
++		}
++		uint64_t addr = 0;
++		IOReturn ret = mapSharedEvent(ev, &addr);
++		mach_port_name_t portName = 0;
++		if (ret == kIOReturnSuccess) {
++			ret = IOUserClient::copyPortNameForObjectInTask(fTask, ev, &portName);
++		}
++		if (ret == kIOReturnSuccess) {
++			args->scalarOutput[0] = (uint64_t)portName;
++			args->scalarOutput[1] = addr;
++			args->scalarOutputCount = 2;
++		}
++		ev->release();
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSweetSurfaceSharedEventLookup: {
++		if (args->scalarInputCount < 1 || args->scalarOutputCount < 4) {
++			return kIOReturnBadArgument;
++		}
++		OSObject *obj = NULL;
++		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)(uint32_t)arg0, &obj);
++		SweetSharedEvent *ev = OSDynamicCast(SweetSharedEvent, obj);
++		if (ret == kIOReturnSuccess && ev == NULL) {
++			ret = kIOReturnBadArgument;
++		}
++		uint64_t addr = 0;
++		if (ret == kIOReturnSuccess) {
++			ret = mapSharedEvent(ev, &addr);
++		}
++		if (ret == kIOReturnSuccess) {
++			args->scalarOutput[0] = arg0;
++			args->scalarOutput[1] = addr;
++			args->scalarOutput[2] = ev->traceID;
++			args->scalarOutput[3] = ev->options;
++			args->scalarOutputCount = 4;
++		}
++		OSSafeReleaseNULL(obj);
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSweetSurfaceSharedEventAddListener: {
++		if (args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL ||
++		    args->asyncReferenceCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		uint64_t listenerKey = args->asyncReference[kIOAsyncCalloutRefconIndex];
++		SweetSharedEventListener *l = OSTypeAlloc(SweetSharedEventListener);
++		if (l == NULL || !l->initWithAsync(listenerKey, args->asyncReference, args->asyncReferenceCount)) {
++			OSSafeReleaseNULL(l);
++			return kIOReturnNoMemory;
++		}
++		SweetSharedEventListener *replaced = NULL;
++		IOLockLock(fLock);
++		for (unsigned int i = fListeners->getCount(); i > 0; i--) {
++			SweetSharedEventListener *cur = (SweetSharedEventListener *)fListeners->getObject(i - 1);
++			if (cur != NULL && cur->key == listenerKey) {
++				replaced = cur;
++				replaced->retain();
++				fListeners->removeObject(i - 1);
++				break;
++			}
++		}
++		bool ok = fListeners->setObject(l);
++		IOLockUnlock(fLock);
++		if (replaced != NULL) {
++			replaced->invalidate();
++			replaced->release();
++		}
++		if (!ok) {
++			l->invalidate();
++			l->release();
++			return kIOReturnNoMemory;
++		}
++		l->release();
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++	case kSweetSurfaceSharedEventRemoveListener: {
++		if (args->scalarInputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		SweetSharedEventListener *removed = NULL;
++		IOLockLock(fLock);
++		for (unsigned int i = fListeners->getCount(); i > 0; i--) {
++			SweetSharedEventListener *cur = (SweetSharedEventListener *)fListeners->getObject(i - 1);
++			if (cur != NULL && cur->key == arg0) {
++				removed = cur;
++				removed->retain();
++				fListeners->removeObject(i - 1);
++				break;
++			}
++		}
++		IOLockUnlock(fLock);
++		if (removed != NULL) {
++			removed->invalidate();
++			removed->release();
++		}
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++	case kSweetSurfaceSharedEventNotify: {
++		if (args->scalarInputCount < 5) {
++			return kIOReturnBadArgument;
++		}
++		mach_port_name_t portName = (mach_port_name_t)(uint32_t)args->scalarInput[0];
++		uint64_t listenerKey = args->scalarInput[1];
++		uint64_t eventObj = args->scalarInput[2];
++		uint64_t blockPtr = args->scalarInput[3];
++		uint64_t waitVal = args->scalarInput[4];
++		OSObject *obj = NULL;
++		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, portName, &obj);
++		SweetSharedEvent *ev = OSDynamicCast(SweetSharedEvent, obj);
++		SweetSharedEventListener *l = copyListener(listenerKey);
++		if (ret == kIOReturnSuccess && (ev == NULL || l == NULL)) {
++			ret = kIOReturnNotFound;
++		}
++		if (ret == kIOReturnSuccess) {
++			ret = ev->addWaiter(l, eventObj, blockPtr, waitVal);
++		}
++		OSSafeReleaseNULL(l);
++		OSSafeReleaseNULL(obj);
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSweetSurfaceClientSignalEvent: {
++		if (args->scalarInputCount < 4) {
++			return kIOReturnBadArgument;
++		}
++		mach_port_name_t portName = (mach_port_name_t)(uint32_t)args->scalarInput[2];
++		uint64_t newVal = args->scalarInput[3];
++		OSObject *obj = NULL;
++		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, portName, &obj);
++		SweetSharedEvent *ev = OSDynamicCast(SweetSharedEvent, obj);
++		if (ret == kIOReturnSuccess && ev == NULL) {
++			ret = kIOReturnBadArgument;
++		}
++		if (ret == kIOReturnSuccess) {
++			ev->signal(newVal);
++		}
++		OSSafeReleaseNULL(obj);
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
+ 	default:
+ 		/*
+ 		 * A call that answers with a lock result (child surfaces, anything this
+@@ -1757,14 +2411,55 @@ IOSurfaceRootUserClient::dropView(uint32_t id, bool detachedFirst)
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::trapSharedEventWait(void *portArg, void *valArg, void *timeoutMsArg,
++    void *, void *, void *)
++{
++	mach_port_name_t portName = (mach_port_name_t)(uintptr_t)portArg;
++	uint64_t waitVal = (uint64_t)(uintptr_t)valArg;
++	uint64_t timeoutMs = (uint64_t)(uintptr_t)timeoutMsArg;
++	OSObject *obj = NULL;
++	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, portName, &obj);
++	SweetSharedEvent *ev = OSDynamicCast(SweetSharedEvent, obj);
++	if (ret == kIOReturnSuccess && ev == NULL) {
++		ret = kIOReturnBadArgument;
++	}
++	if (ret == kIOReturnSuccess) {
++		ret = ev->waitForValue(waitVal, timeoutMs);
++	}
++	OSSafeReleaseNULL(obj);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapSharedEventSignal(void *portArg, void *valArg,
++    void *, void *, void *, void *)
++{
++	mach_port_name_t portName = (mach_port_name_t)(uintptr_t)portArg;
++	uint64_t newVal = (uint64_t)(uintptr_t)valArg;
++	OSObject *obj = NULL;
++	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, portName, &obj);
++	SweetSharedEvent *ev = OSDynamicCast(SweetSharedEvent, obj);
++	if (ret == kIOReturnSuccess && ev == NULL) {
++		ret = kIOReturnBadArgument;
++	}
++	if (ret == kIOReturnSuccess) {
++		ev->signal(newVal);
++	}
++	OSSafeReleaseNULL(obj);
++	return ret;
++}
++
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+-	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
++	[kSweetSurfaceTrapIncrementUse]      = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]      = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapLock]              = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
++	[kSweetSurfaceTrapUnlock]            = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	/* 4 only detaches (see trapDetach); 5 releases. */
+-	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
+-	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[kSweetSurfaceTrapRelease]           = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
++	[kSweetSurfaceTrapReleaseFailed]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[kSweetSurfaceTrapSharedEventWait]   = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapSharedEventWait },
++	[kSweetSurfaceTrapSharedEventSignal] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapSharedEventSignal },
+ };
+ 
+ IOExternalTrap *
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 38ac651..7e4adea 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -92,6 +92,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetIOFramebuffer;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOSurfaceRoot;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
