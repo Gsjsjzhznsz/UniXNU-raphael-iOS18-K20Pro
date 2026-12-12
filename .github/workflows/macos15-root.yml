@@ -27,6 +27,10 @@ on:
         description: Parallel jobs (empty = nproc)
         required: false
         default: ""
+      ssh_pubkey:
+        description: Optional SSH public key installed into /var/root/.ssh/authorized_keys
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -58,7 +62,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           # dmg2img/apfs-fuse are not used any more: 7z reads the dmg's APFS volume directly.
-          PKGS="python3 curl hfsprogs util-linux zstd p7zip-full rsync fdisk"
+          PKGS="python3 curl hfsprogs util-linux zstd p7zip-full rsync fdisk openssh-client"
           sudo apt-get install -y -qq --no-install-recommends $PKGS || {
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends $PKGS
@@ -153,6 +157,8 @@ jobs:
           ls -l "$WORK/basetree/System/Library/dyld/"
 
       - name: Create and populate the HFS+ root image
+        env:
+          SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
         run: |
           set -euo pipefail
           cd "$WORK"
@@ -172,8 +178,62 @@ jobs:
           sudo mkdir -p "$D/private/var/log/dm" "$D/private/var/tmp/RecoveryTemp" \
             "$D/private/var/tmp/InstallerCookies" "$D/private/var/tmp/OSISPredicateUpdateProductTemp" \
             "$D/private/var/root/Library/Keychains" "$D/private/var/root/Library/Containers" \
-            "$D/private/var/db/mds" "$D/Library/LaunchDaemons"
+            "$D/private/var/db/mds" "$D/Library/LaunchDaemons" \
+            "$D/private/var/db/diagnostics/timesync" "$D/private/var/db/uuidtext" \
+            "$D/private/var/keybags" "$D/private/var/empty" \
+            "$D/private/var/root/.ssh" "$D/private/etc/ssh/sshd_config.d"
           sudo chmod 1777 "$D/private/tmp" "$D/private/var/tmp" "$D/private/var/db/mds"
+          sudo chmod 751 "$D/private/var/db/diagnostics"
+          sudo chmod 700 "$D/private/var/keybags" "$D/private/var/root/.ssh"
+          sudo chmod 755 "$D/private/var/empty"
+          for d in "$D/private/var/db/diagnostics" "$D/private/var/db/diagnostics/timesync" "$D/private/var/db/uuidtext"; do
+            sudo touch "$d/.migrated"
+            sudo chmod 644 "$d/.migrated"
+          done
+          sudo tee "$D/private/var/keybags/systembag.kb" >/dev/null <<'KB'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>
+          KB
+          sudo chmod 600 "$D/private/var/keybags/systembag.kb"
+          # Enable logd in BaseSystem/Recovery and remove _PanicOnCrash so double crash never panics.
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d.pop('_LimitLoadToVariant', None)
+          d.pop('_PanicOnCrash', None)
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist
+          fi
+          # BaseSystem lacks /usr/bin/ssh-keygen; pre-generate host keys in /var/tmp where /etc/ssh symlinks point.
+          for ktype in ed25519 rsa ecdsa; do
+            sudo rm -f "$D/private/var/tmp/ssh_host_${ktype}_key" "$D/private/var/tmp/ssh_host_${ktype}_key.pub"
+            sudo ssh-keygen -q -t "$ktype" -N "" -f "$D/private/var/tmp/ssh_host_${ktype}_key"
+            sudo chmod 600 "$D/private/var/tmp/ssh_host_${ktype}_key"
+          done
+          sudo tee "$D/private/etc/ssh/sshd_config.d/00-unixnu.conf" >/dev/null <<'SSHDCONF'
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          HostKey /etc/ssh/ssh_host_rsa_key
+          HostKey /etc/ssh/ssh_host_ecdsa_key
+          PermitRootLogin prohibit-password
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          StrictModes no
+          UseDNS no
+          SSHDCONF
+          sudo chmod 644 "$D/private/etc/ssh/sshd_config.d/00-unixnu.conf"
+          if [ -n "${SSH_PUBKEY:-}" ]; then
+            printf '%s\n' "$SSH_PUBKEY" | sudo tee "$D/private/var/root/.ssh/authorized_keys" >/dev/null
+            sudo chmod 600 "$D/private/var/root/.ssh/authorized_keys"
+          fi
+          sudo chown -R 0:0 "$D/private/var/root/.ssh" "$D/private/etc/ssh/sshd_config.d"
           test -f /mnt/macosroot/private/var/db/dslocal/nodes/Default/users/_distnote.plist
           test -f /mnt/macosroot/private/etc/passwd
           # Keep root writable (rootrw=1) and avoid mount_tmpfs over pre-populated Data.
@@ -220,6 +280,22 @@ jobs:
             "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
           sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
             "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist" >/dev/null <<'SSHDPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.sshd</string>
+            <key>ProgramArguments</key><array>
+              <string>/usr/sbin/sshd</string><string>-D</string><string>-e</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          SSHDPLIST
+          sudo chown 0:0 "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
           echo "bring-up job installed"
 
       - name: PAC-strip the arm64e userland
@@ -250,6 +326,8 @@ jobs:
           set -euo pipefail
           sudo chown -R 0:0 /mnt/macosroot/System /mnt/macosroot/usr /mnt/macosroot/bin /mnt/macosroot/sbin \
             /mnt/macosroot/Library /mnt/macosroot/private /mnt/macosroot/Applications || true
+          sudo chown -R 272:272 /mnt/macosroot/System/Volumes/Data/private/var/db/diagnostics \
+            /mnt/macosroot/System/Volumes/Data/private/var/db/uuidtext || true
           sync
           sudo umount /mnt/macosroot
           sudo losetup -d "$RDEV" || true

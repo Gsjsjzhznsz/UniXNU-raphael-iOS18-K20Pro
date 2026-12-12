@@ -1,0 +1,66 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -545,6 +545,52 @@ static struct mac_policy_conf sweet_amfi_name_mac_conf = {
+ 
+ static mac_policy_handle_t sweet_amfi_name_mac_handle;
+ 
++/*
++ * Policy "Quarantine": macOS daemons (notably cfprefsd) call
++ * qtn_proc_apply_to_self() -> __mac_syscall("Quarantine", 0x57, arg) and
++ * exit(254) when no Quarantine policy is registered. Accept apply ops (0),
++ * report query ops as not quarantined (ENOENT), and return ENOPOLICY for
++ * responsibility ops (0xb4..0xbb) to preserve default fallback behavior.
++ */
++static uint64_t sweet_quarantine_ops_seen[4];
++
++static int
++sweet_quarantine_syscall(struct proc *p, int call, __unused user_addr_t arg)
++{
++	if (call >= 0 && call < 256 && !(sweet_quarantine_ops_seen[call / 64] & (1ULL << (call % 64)))) {
++		sweet_quarantine_ops_seen[call / 64] |= 1ULL << (call % 64);
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Quarantine: %s op 0x%x\n", name, call);
++	}
++	switch (call) {
++	case 0x51: /* file_apply_to_path */
++	case 0x53: /* file_apply_to_fd */
++	case 0x56: /* proc_apply_to_pid */
++	case 0x57: /* proc_apply_to_self */
++		return 0;
++	case 0x50: /* file_init_with_path */
++	case 0x52: /* file_init_with_fd */
++	case 0x54: /* proc_init_with_self */
++	case 0x55: /* proc_init_with_pid */
++		return ENOENT;
++	default:
++		return ENOPOLICY;
++	}
++}
++
++static const struct mac_policy_ops sweet_quarantine_mac_ops = {
++	.mpo_policy_syscall = sweet_quarantine_syscall,
++};
++
++static struct mac_policy_conf sweet_quarantine_mac_conf = {
++	.mpc_name = "Quarantine",
++	.mpc_fullname = "SWEET Quarantine userland stand-in",
++	.mpc_ops = &sweet_quarantine_mac_ops,
++};
++
++static mac_policy_handle_t sweet_quarantine_mac_handle;
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -557,6 +603,9 @@ sweet_amfi_policy_register(void)
+ 	error = mac_policy_register(&sweet_amfi_name_mac_conf, &sweet_amfi_name_mac_handle, NULL);
+ 	printf("SWEET AMFI: \"AMFI\" syscall policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_quarantine_mac_conf, &sweet_quarantine_mac_handle, NULL);
++	printf("SWEET Quarantine: \"Quarantine\" syscall policy %s (%d)\n",
++	    error ? "NOT registered" : "registered", error);
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
