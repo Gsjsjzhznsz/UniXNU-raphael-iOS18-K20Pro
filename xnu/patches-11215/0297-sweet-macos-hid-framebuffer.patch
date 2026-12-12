@@ -1,0 +1,1153 @@
+diff --git a/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp b/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp
+@@ -0,0 +1,401 @@
++/*
++ * SWEET: Built-in IOHIDSystem for macOS WindowServer (arm64e userspace).
++ *
++ * macOS SkyLight/WindowServer opens IOService:/IOResources/IOHIDSystem via
++ * NXOpenEventStatus / IOServiceOpen (types kIOHIDServerConnectType=0,
++ * kIOHIDParamConnectType=1, kIOHIDEventSystemConnectType=3), maps shared
++ * memory (EvOffsets + EvGlobals), and enables events/cursor.
++ *
++ * Gated behind sweetmacos=1 (or sweetarm64e=1 when sweetmacos is unset) so
++ * existing iOS boots remain untouched.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOKitKeys.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++#include "IOHIDShared.h"
++
++static_assert(sizeof(EvOffsets) == 8, "EvOffsets ABI");
++
++static bool
++sweet_hid_macos_enabled(void)
++{
++	int v = 0;
++
++	if (PE_parse_boot_argn("sweetmacos", &v, sizeof(v))) {
++		return v != 0;
++	}
++	if (PE_parse_boot_argn("sweetarm64e", &v, sizeof(v))) {
++		return v != 0;
++	}
++	return false;
++}
++
++class IOHIDUserClient;
++
++class IOHIDSystem : public IOService {
++	OSDeclareDefaultStructors(IOHIDSystem);
++
++public:
++	IOLock                   *fLock;
++	IOBufferMemoryDescriptor *fShmem;
++	SInt16                    fWidth;
++	SInt16                    fHeight;
++	uint32_t                  fShmemVersion;
++
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn ensureShmem(uint32_t version);
++	IOReturn setBounds(const IOGBounds *bounds);
++};
++
++OSDefineMetaClassAndStructors(IOHIDSystem, IOService);
++
++class IOHIDUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOHIDUserClient);
++
++public:
++	IOHIDSystem              *fOwner;
++	task_t                    fTask;
++	UInt32                    fType;
++	mach_port_t               fNotifyPort;
++	IOBufferMemoryDescriptor *fQueueMem;
++	uint32_t                  fLoggedMask;
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOHIDUserClient, IOUserClient);
++
++bool
++IOHIDSystem::start(IOService *provider)
++{
++	PE_Video video;
++
++	if (!sweet_hid_macos_enabled()) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	bzero(&video, sizeof(video));
++	PE_current_console(&video);
++	fWidth = video.v_width ? (SInt16)video.v_width : 1080;
++	fHeight = video.v_height ? (SInt16)video.v_height : 2340;
++	fLock = IOLockAlloc();
++	if (fLock == NULL) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IOHIDUserClient");
++	setProperty("HIDIdleTime", 0ULL, 64);
++	OSDictionary *params = OSDictionary::withCapacity(4);
++	if (params != NULL) {
++		setProperty("HIDParameters", params);
++		params->release();
++	}
++	registerService();
++	IOLog("SWEET HID: IOHIDSystem registered (%dx%d)\n", (int)fWidth, (int)fHeight);
++	return true;
++}
++
++void
++IOHIDSystem::free(void)
++{
++	OSSafeReleaseNULL(fShmem);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOService::free();
++}
++
++IOReturn
++IOHIDSystem::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDSystem::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    __unused OSDictionary *properties, IOUserClient **handler)
++{
++	IOHIDUserClient *client = OSTypeAlloc(IOHIDUserClient);
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDSystem::ensureShmem(uint32_t version)
++{
++	IOLockLock(fLock);
++	if (fShmem == NULL) {
++		size_t sz = (size_t)round_page(sizeof(EvOffsets) + sizeof(EvGlobals));
++		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionNone | kIOMemoryKernelUserShared, sz);
++		if (md != NULL) {
++			uint8_t *base = (uint8_t *)md->getBytesNoCopy();
++			bzero(base, sz);
++			EvOffsets *eop = (EvOffsets *)base;
++			eop->evGlobalsOffset = (int)sizeof(EvOffsets);
++			eop->evShmemOffset = (int)(sizeof(EvOffsets) + sizeof(EvGlobals));
++			EvGlobals *evg = (EvGlobals *)(base + sizeof(EvOffsets));
++			uint32_t ver = version ? version : kIOHIDCurrentShmemVersion;
++			evg->version = (int)ver;
++			evg->structSize = (int)sizeof(EvGlobals);
++			evg->workBounds.minx = 0;
++			evg->workBounds.maxx = fWidth;
++			evg->workBounds.miny = 0;
++			evg->workBounds.maxy = fHeight;
++			evg->cursorLoc.x = (SInt16)(fWidth / 2);
++			evg->cursorLoc.y = (SInt16)(fHeight / 2);
++			evg->LLEHead = 0;
++			evg->LLETail = 0;
++			evg->LLELast = 0;
++			fShmemVersion = ver;
++			fShmem = md;
++		}
++	}
++	IOReturn ret = (fShmem != NULL) ? kIOReturnSuccess : kIOReturnNoMemory;
++	IOLockUnlock(fLock);
++	return ret;
++}
++
++IOReturn
++IOHIDSystem::setBounds(const IOGBounds *bounds)
++{
++	if (bounds == NULL) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	if (fShmem != NULL) {
++		uint8_t *base = (uint8_t *)fShmem->getBytesNoCopy();
++		EvGlobals *evg = (EvGlobals *)(base + sizeof(EvOffsets));
++		evg->workBounds.minx = bounds->minx;
++		evg->workBounds.maxx = bounds->maxx;
++		evg->workBounds.miny = bounds->miny;
++		evg->workBounds.maxy = bounds->maxy;
++	}
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++bool
++IOHIDUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fType = type;
++	fNotifyPort = MACH_PORT_NULL;
++	return true;
++}
++
++bool
++IOHIDUserClient::start(IOService *provider)
++{
++	fOwner = OSDynamicCast(IOHIDSystem, provider);
++	if (fOwner == NULL || !IOUserClient::start(provider)) {
++		return false;
++	}
++	IOLog("SWEET HID: IOHIDUserClient open type=%u\n", (unsigned)fType);
++	return true;
++}
++
++IOReturn
++IOHIDUserClient::clientClose(void)
++{
++	if (fNotifyPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fNotifyPort);
++		fNotifyPort = MACH_PORT_NULL;
++	}
++	OSSafeReleaseNULL(fQueueMem);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++IOHIDUserClient::free(void)
++{
++	if (fNotifyPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fNotifyPort);
++		fNotifyPort = MACH_PORT_NULL;
++	}
++	OSSafeReleaseNULL(fQueueMem);
++	IOUserClient::free();
++}
++
++IOReturn
++IOHIDUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++    __unused io_user_reference_t refCon)
++{
++	if (fNotifyPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fNotifyPort);
++	}
++	fNotifyPort = port;
++	IOLog("SWEET HID: registerNotificationPort type=%u\n", (unsigned)type);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDUserClient::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	if (fType == kIOHIDEventSystemConnectType) {
++		if (fQueueMem == NULL) {
++			fQueueMem = IOBufferMemoryDescriptor::withOptions(
++			    kIODirectionNone | kIOMemoryKernelUserShared, PAGE_SIZE);
++			if (fQueueMem != NULL) {
++				bzero(fQueueMem->getBytesNoCopy(), PAGE_SIZE);
++			}
++		}
++		if (fQueueMem == NULL) {
++			return kIOReturnNoMemory;
++		}
++		fQueueMem->retain();
++		*memory = fQueueMem;
++		*options = 0;
++		return kIOReturnSuccess;
++	}
++	if (type == kIOHIDGlobalMemory) {
++		IOReturn err = fOwner->ensureShmem(kIOHIDCurrentShmemVersion);
++		if (err != kIOReturnSuccess) {
++			return err;
++		}
++		fOwner->fShmem->retain();
++		*memory = fOwner->fShmem;
++		*options = 0;
++		return kIOReturnSuccess;
++	}
++	return kIOReturnBadArgument;
++}
++
++IOReturn
++IOHIDUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	if (selector < 32 && !(fLoggedMask & (1U << selector))) {
++		fLoggedMask |= (1U << selector);
++		IOLog("SWEET HID: uc type=%u sel=%u scIn=%u stIn=%u scOut=%u stOut=%u\n",
++		    (unsigned)fType, (unsigned)selector,
++		    (unsigned)args->scalarInputCount, (unsigned)args->structureInputSize,
++		    (unsigned)args->scalarOutputCount, (unsigned)args->structureOutputSize);
++	}
++
++	if (fType == kIOHIDEventSystemConnectType) {
++		switch (selector) {
++		case 0: /* createEventQueue */
++			if (fQueueMem == NULL) {
++				fQueueMem = IOBufferMemoryDescriptor::withOptions(
++				    kIODirectionNone | kIOMemoryKernelUserShared, PAGE_SIZE);
++				if (fQueueMem != NULL) {
++					bzero(fQueueMem->getBytesNoCopy(), PAGE_SIZE);
++				}
++			}
++			if (fQueueMem == NULL) {
++				return kIOReturnNoMemory;
++			}
++			if (args->scalarOutputCount >= 1) {
++				args->scalarOutput[0] = 1;
++			}
++			return kIOReturnSuccess;
++		case 1: /* destroyEventQueue */
++		case 2: /* tickle */
++			return kIOReturnSuccess;
++		default:
++			return kIOReturnUnsupported;
++		}
++	}
++
++	switch (selector) {
++	case 0: { /* createShmem */
++		uint32_t ver = kIOHIDCurrentShmemVersion;
++		if (args->scalarInputCount > 0) {
++			ver = (uint32_t)args->scalarInput[0];
++		}
++		return fOwner->ensureShmem(ver);
++	}
++	case 1: /* setEventsEnable */
++	case 2: /* setCursorEnable */
++	case 3: /* extPostEvent */
++	case 4: /* extSetMouseLocation */
++	case 8: /* extUnregisterVirtualDisplay */
++	case 9: /* extSetVirtualDisplayBounds */
++	case 11: /* setContinuousCursorEnable */
++	case 12: /* extSetOnScreenBounds */
++		return kIOReturnSuccess;
++	case 5: /* extGetButtonEventNum / extGetStateForSelector */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 0;
++		}
++		return kIOReturnSuccess;
++	case 6: /* extSetBounds / extSetStateForSelector */
++		if (fType == kIOHIDServerConnectType &&
++		    args->structureInput != NULL &&
++		    args->structureInputSize >= sizeof(IOGBounds)) {
++			return fOwner->setBounds((const IOGBounds *)args->structureInput);
++		}
++		return kIOReturnSuccess;
++	case 7: /* extRegisterVirtualDisplay */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 1;
++		}
++		return kIOReturnSuccess;
++	case 10: /* extGetUserHidActivityState */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 1;
++		}
++		return kIOReturnSuccess;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++#endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetIOFramebuffer.cpp b/iokit/Kernel/arm/SweetIOFramebuffer.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetIOFramebuffer.cpp
+@@ -0,0 +1,708 @@
++/*
++ * SWEET: Built-in IOFramebuffer (SweetIOFramebuffer) + IODisplayConnect +
++ * AppleDisplay for macOS WindowServer / CoreDisplay on raphael.
++ *
++ * Exposes the boot continuous-splash physical framebuffer (PE_state.video) as
++ * kIOFBVRAMMemory (type 110) with kIOMapWriteCombineCache so SkyLight's
++ * software compositor renders directly to panel memory, plus shared cursor
++ * shmem (type 100) and the 22 IOGraphicsFamily IOFramebufferUserClient
++ * selectors. Gated behind sweetmacos=1 (or sweetarm64e=1).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOKitKeys.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++extern "C" uint64_t mach_absolute_time(void);
++
++struct SweetIOGPoint {
++	int16_t x;
++	int16_t y;
++};
++
++struct SweetIOGSize {
++	int16_t width;
++	int16_t height;
++};
++
++struct SweetIOGBounds {
++	int16_t minx;
++	int16_t maxx;
++	int16_t miny;
++	int16_t maxy;
++};
++
++struct SweetIOPixelInformation {
++	uint32_t bytesPerRow;
++	uint32_t bytesPerPlane;
++	uint32_t bitsPerPixel;
++	uint32_t pixelType;
++	uint32_t componentCount;
++	uint32_t bitsPerComponent;
++	uint32_t componentMasks[16];
++	char     pixelFormat[64];
++	uint32_t flags;
++	uint32_t activeWidth;
++	uint32_t activeHeight;
++	uint32_t reserved[2];
++};
++static_assert(sizeof(SweetIOPixelInformation) == 172, "IOPixelInformation ABI");
++
++struct SweetIODisplayModeInformation {
++	uint32_t nominalWidth;
++	uint32_t nominalHeight;
++	uint32_t refreshRate;
++	int32_t  maxDepthIndex;
++	uint32_t flags;
++	uint16_t imageWidth;
++	uint16_t imageHeight;
++	uint32_t reserved[3];
++};
++static_assert(sizeof(SweetIODisplayModeInformation) == 36, "IODisplayModeInformation ABI");
++
++struct SweetIOFBDisplayModeDescription {
++	SweetIODisplayModeInformation info;
++	uint8_t                       timingInfo[168];
++};
++static_assert(sizeof(SweetIOFBDisplayModeDescription) == 204, "IOFBDisplayModeDescription ABI");
++
++struct SweetStdFBShmem {
++	int32_t        cursorSema;
++	int32_t        frame;
++	char           cursorShow;
++	char           cursorObscured;
++	char           shieldFlag;
++	char           shielded;
++	SweetIOGBounds saveRect;
++	SweetIOGBounds shieldRect;
++	SweetIOGPoint  cursorLoc;
++	SweetIOGBounds cursorRect;
++	SweetIOGBounds oldCursorRect;
++	SweetIOGBounds screenBounds;
++	int32_t        version;
++	int32_t        structSize;
++	uint64_t       vblTime;
++	uint64_t       vblDelta;
++	uint64_t       vblCount;
++	uint64_t       vblDrift;
++	uint64_t       vblDeltaMeasured;
++	uint64_t       vblDeltaReal;
++	uint32_t       reservedC[22];
++	uint8_t        hardwareCursorCapable;
++	uint8_t        hardwareCursorActive;
++	uint8_t        hardwareCursorShields;
++	uint8_t        reservedB[1];
++	SweetIOGSize   cursorSize[4];
++	SweetIOGPoint  hotSpot[4];
++};
++static_assert(__builtin_offsetof(SweetStdFBShmem, version) == 56, "StdFBShmem version offset");
++static_assert(sizeof(SweetStdFBShmem) == 240, "StdFBShmem ABI size");
++
++static const uint8_t kSweetEdid1080x2340[128] = {
++	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x06, 0x10, 0x00, 0xa0, 0x01, 0x00, 0x00, 0x00,
++	0x01, 0x23, 0x01, 0x03, 0x80, 0x07, 0x0f, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
++	0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xf0, 0x42, 0x38, 0x78, 0x40, 0x24, 0x28, 0x90, 0x18, 0x20,
++	0x88, 0x00, 0x44, 0x93, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x53, 0x77, 0x65,
++	0x65, 0x74, 0x20, 0x44, 0x69, 0x73, 0x70, 0x6c, 0x61, 0x79, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x32,
++	0x4b, 0x1e, 0xa0, 0x14, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8,
++};
++
++#define SWEET_IOFB_VSYNC_US        16667
++#define SWEET_IOFB_CURSOR_MEM      100U
++#define SWEET_IOFB_VRAM_MEM        110U
++
++static bool
++sweet_iofb_macos_enabled(void)
++{
++	int v = 0;
++
++	if (PE_parse_boot_argn("sweetmacos", &v, sizeof(v))) {
++		return v != 0;
++	}
++	if (PE_parse_boot_argn("sweetarm64e", &v, sizeof(v))) {
++		return v != 0;
++	}
++	return false;
++}
++
++class IOFramebuffer : public IOService {
++	OSDeclareDefaultStructors(IOFramebuffer);
++};
++OSDefineMetaClassAndStructors(IOFramebuffer, IOService);
++
++class IODisplayConnect : public IOService {
++	OSDeclareDefaultStructors(IODisplayConnect);
++};
++OSDefineMetaClassAndStructors(IODisplayConnect, IOService);
++
++class AppleDisplay : public IOService {
++	OSDeclareDefaultStructors(AppleDisplay);
++};
++OSDefineMetaClassAndStructors(AppleDisplay, IOService);
++
++class IOFramebufferUserClient;
++
++class SweetIOFramebuffer : public IOFramebuffer {
++	OSDeclareDefaultStructors(SweetIOFramebuffer);
++
++	static void vblFired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	uint64_t                  fPhys;
++	uint32_t                  fWidth;
++	uint32_t                  fHeight;
++	uint32_t                  fRowBytes;
++	size_t                    fVramSize;
++	IOLock                   *fLock;
++	IOWorkLoop               *fWorkLoop;
++	IOTimerEventSource       *fVsync;
++	IOMemoryDescriptor       *fVramMem;
++	IOBufferMemoryDescriptor *fCursorMem;
++	SweetStdFBShmem          *fShmem;
++	bool                      fConsolePaused;
++
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn createSharedCursor(uint32_t cursorVersion, uint32_t maxWidth, uint32_t maxWaitWidth);
++	void pauseConsole(void);
++};
++
++OSDefineMetaClassAndStructors(SweetIOFramebuffer, IOFramebuffer);
++
++class IOFramebufferUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOFramebufferUserClient);
++
++public:
++	SweetIOFramebuffer *fFB;
++	task_t              fTask;
++	UInt32              fType;
++	mach_port_t         fPort;
++	uint32_t            fLoggedSelMask;
++	uint32_t            fSetAttrLogged;
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOFramebufferUserClient, IOUserClient);
++
++void
++SweetIOFramebuffer::vblFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetIOFramebuffer *fb = (SweetIOFramebuffer *)owner;
++
++	IOLockLock(fb->fLock);
++	if (fb->fShmem != NULL) {
++		uint64_t now = mach_absolute_time();
++		uint64_t prev = fb->fShmem->vblTime;
++		fb->fShmem->vblTime = now;
++		fb->fShmem->vblDelta = prev ? (now - prev) : 16666667ULL;
++		fb->fShmem->vblCount++;
++		fb->fShmem->vblDeltaMeasured = fb->fShmem->vblDelta;
++		fb->fShmem->vblDeltaReal = fb->fShmem->vblDelta;
++	}
++	IOLockUnlock(fb->fLock);
++	sender->setTimeoutUS(SWEET_IOFB_VSYNC_US);
++}
++
++bool
++SweetIOFramebuffer::start(IOService *provider)
++{
++	PE_Video video;
++
++	if (!sweet_iofb_macos_enabled()) {
++		return false;
++	}
++	if (!IOFramebuffer::start(provider)) {
++		return false;
++	}
++	bzero(&video, sizeof(video));
++	PE_current_console(&video);
++	fPhys = video.v_baseAddr;
++	fWidth = (uint32_t)video.v_width;
++	fHeight = (uint32_t)video.v_height;
++	fRowBytes = (uint32_t)video.v_rowBytes;
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++		IOLog("SWEET IOFB: no boot framebuffer\n");
++		return false;
++	}
++	fVramSize = (size_t)round_page((size_t)fRowBytes * (size_t)fHeight);
++	fLock = IOLockAlloc();
++	fVramMem = IOMemoryDescriptor::withPhysicalAddress(fPhys, fVramSize, kIODirectionInOut);
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fLock == NULL || fVramMem == NULL || fWorkLoop == NULL) {
++		IOLog("SWEET IOFB: allocation failed\n");
++		return false;
++	}
++	fVsync = IOTimerEventSource::timerEventSource(this, &SweetIOFramebuffer::vblFired);
++	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++		IOLog("SWEET IOFB: timer init failed\n");
++		return false;
++	}
++	fVsync->setTimeoutUS(SWEET_IOFB_VSYNC_US);
++
++	setProperty(kIOUserClientClassKey, "IOFramebufferUserClient");
++	setProperty("IOFBDependentID", getRegistryEntryID(), 64);
++	setProperty("IOFBDependentIndex", 0ULL, 32);
++	setProperty("IOFBMemorySize", (uint64_t)fVramSize, 32);
++	setProperty("IOFBGammaCount", 256ULL, 32);
++	setProperty("IOFBGammaWidth", 8ULL, 32);
++	setProperty("IOFBGammaHeaderSize", 0ULL, 32);
++	setProperty("IOFBNeedsRefresh", kOSBooleanFalse);
++	setProperty("built-in", kOSBooleanTrue);
++	setProperty("IOFBIntegrated", kOSBooleanTrue);
++	OSDictionary *cinfo = OSDictionary::withCapacity(2);
++	if (cinfo != NULL) {
++		setProperty("IOFBCursorInfo", cinfo);
++		cinfo->release();
++	}
++
++	IODisplayConnect *conn = OSTypeAlloc(IODisplayConnect);
++	AppleDisplay *disp = OSTypeAlloc(AppleDisplay);
++	OSData *edidData = OSData::withBytes(kSweetEdid1080x2340, sizeof(kSweetEdid1080x2340));
++
++	if (conn != NULL && conn->init() && conn->attach(this)) {
++		conn->setName("display0");
++		conn->setProperty("IODisplayConnectFlags", 0x800ULL, 32);
++		conn->registerService();
++		if (disp != NULL && disp->init() && disp->attach(conn)) {
++			disp->setName("AppleDisplay");
++			disp->setProperty("DisplayVendorID", 0x0610ULL, 32);
++			disp->setProperty("DisplayProductID", 0xa000ULL, 32);
++			disp->setProperty("IODisplayHasBacklight", kOSBooleanTrue);
++			disp->setProperty("IODisplayIsDigital", kOSBooleanTrue);
++			if (edidData != NULL) {
++				disp->setProperty("IODisplayEDID", edidData);
++			}
++			disp->registerService();
++		}
++	}
++	if (edidData != NULL) {
++		edidData->release();
++	}
++	if (disp != NULL) {
++		disp->release();
++	}
++	if (conn != NULL) {
++		conn->release();
++	}
++
++	registerService();
++	IOLog("SWEET IOFB: SweetIOFramebuffer %ux%u stride %u phys 0x%llx vram %zu\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fVramSize);
++	return true;
++}
++
++void
++SweetIOFramebuffer::free(void)
++{
++	if (fVsync != NULL && fWorkLoop != NULL) {
++		fVsync->cancelTimeout();
++		fWorkLoop->removeEventSource(fVsync);
++	}
++	OSSafeReleaseNULL(fVsync);
++	OSSafeReleaseNULL(fWorkLoop);
++	OSSafeReleaseNULL(fCursorMem);
++	fShmem = NULL;
++	OSSafeReleaseNULL(fVramMem);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOFramebuffer::free();
++}
++
++IOReturn
++SweetIOFramebuffer::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetIOFramebuffer::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    __unused OSDictionary *properties, IOUserClient **handler)
++{
++	IOFramebufferUserClient *client = OSTypeAlloc(IOFramebufferUserClient);
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++void
++SweetIOFramebuffer::pauseConsole(void)
++{
++	int keep = 0;
++
++	if (fConsolePaused) {
++		return;
++	}
++	fConsolePaused = true;
++	PE_parse_boot_argn("sweetfb_keepconsole", &keep, sizeof(keep));
++	if (keep == 0) {
++		PE_Video v;
++		bzero(&v, sizeof(v));
++		PE_current_console(&v);
++		PE_initialize_console(&v, kPEDisableScreen);
++		IOLog("SWEET IOFB: paused kernel video console for WindowServer\n");
++	}
++}
++
++IOReturn
++SweetIOFramebuffer::createSharedCursor(uint32_t cursorVersion, uint32_t maxWidth, uint32_t maxWaitWidth)
++{
++	if (maxWidth == 0 || maxWaitWidth == 0 || maxWidth > 256 || maxWaitWidth > 256) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t ver = cursorVersion & 0xffU;
++	uint32_t numFrames = 4;
++	if (ver == 3) {
++		numFrames = (cursorVersion >> 16) & 0xffU;
++		if (numFrames == 0 || numFrames > 32) {
++			numFrames = 4;
++		}
++	} else if (ver != 2) {
++		ver = 2;
++	}
++
++	size_t maxImg = ((size_t)maxWidth * (size_t)maxWidth * 32U) / 8U;
++	size_t maxWaitImg = ((size_t)maxWaitWidth * (size_t)maxWaitWidth * 32U) / 8U;
++	size_t maxBoth = maxImg > maxWaitImg ? maxImg : maxWaitImg;
++	size_t size = sizeof(SweetStdFBShmem) + maxImg + maxBoth + ((size_t)(numFrames - 1) * maxWaitImg);
++	size_t allocSz = (size_t)round_page(size);
++
++	IOLockLock(fLock);
++	if (fCursorMem != NULL && fCursorMem->getLength() != allocSz) {
++		fShmem = NULL;
++		OSSafeReleaseNULL(fCursorMem);
++	}
++	if (fCursorMem == NULL) {
++		fCursorMem = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionNone | kIOMemoryKernelUserShared, allocSz);
++	}
++	if (fCursorMem == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnNoMemory;
++	}
++	SweetStdFBShmem *sh = (SweetStdFBShmem *)fCursorMem->getBytesNoCopy();
++	bzero(sh, allocSz);
++	sh->version = (int32_t)ver;
++	sh->structSize = (int32_t)size;
++	sh->cursorShow = 1;
++	sh->hardwareCursorCapable = 0;
++	sh->screenBounds.minx = 0;
++	sh->screenBounds.maxx = (int16_t)fWidth;
++	sh->screenBounds.miny = 0;
++	sh->screenBounds.maxy = (int16_t)fHeight;
++	for (uint32_t i = 0; i < 4; i++) {
++		sh->cursorSize[i].width = (int16_t)maxWidth;
++		sh->cursorSize[i].height = (int16_t)maxWidth;
++	}
++	fShmem = sh;
++	IOLockUnlock(fLock);
++
++	pauseConsole();
++	return kIOReturnSuccess;
++}
++
++bool
++IOFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fType = type;
++	fPort = MACH_PORT_NULL;
++	return true;
++}
++
++bool
++IOFramebufferUserClient::start(IOService *provider)
++{
++	fFB = OSDynamicCast(SweetIOFramebuffer, provider);
++	if (fFB == NULL || !IOUserClient::start(provider)) {
++		return false;
++	}
++	IOLog("SWEET IOFB: user client open type=%u\n", (unsigned)fType);
++	return true;
++}
++
++IOReturn
++IOFramebufferUserClient::clientClose(void)
++{
++	if (fPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fPort);
++		fPort = MACH_PORT_NULL;
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++IOFramebufferUserClient::free(void)
++{
++	if (fPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fPort);
++		fPort = MACH_PORT_NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++    __unused io_user_reference_t refCon)
++{
++	if (fPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fPort);
++	}
++	fPort = port;
++	IOLog("SWEET IOFB: registerNotificationPort type=%u\n", (unsigned)type);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOFramebufferUserClient::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOFramebufferUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	IOReturn ret = kIOReturnBadArgument;
++
++	if (type == SWEET_IOFB_CURSOR_MEM) {
++		IOLockLock(fFB->fLock);
++		if (fFB->fCursorMem != NULL) {
++			fFB->fCursorMem->retain();
++			*memory = fFB->fCursorMem;
++			*options = 0;
++			ret = kIOReturnSuccess;
++		}
++		IOLockUnlock(fFB->fLock);
++	} else if (type == SWEET_IOFB_VRAM_MEM || type == 0) {
++		if (fFB->fVramMem != NULL) {
++			fFB->fVramMem->retain();
++			*memory = fFB->fVramMem;
++			*options = kIOMapWriteCombineCache;
++			ret = kIOReturnSuccess;
++		}
++	}
++	IOLog("SWEET IOFB: clientMemoryForType type=%u -> 0x%x\n", (unsigned)type, (unsigned)ret);
++	return ret;
++}
++
++IOReturn
++IOFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	if (selector < 32 && !(fLoggedSelMask & (1U << selector))) {
++		fLoggedSelMask |= (1U << selector);
++		IOLog("SWEET IOFB: uc type=%u sel=%u scIn=%u stIn=%u scOut=%u stOut=%u\n",
++		    (unsigned)fType, (unsigned)selector,
++		    (unsigned)args->scalarInputCount, (unsigned)args->structureInputSize,
++		    (unsigned)args->scalarOutputCount, (unsigned)args->structureOutputSize);
++	}
++
++	switch (selector) {
++	case 0: { /* extCreateSharedCursor */
++		if (args->scalarInputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		return fFB->createSharedCursor((uint32_t)args->scalarInput[0],
++		    (uint32_t)args->scalarInput[1], (uint32_t)args->scalarInput[2]);
++	}
++	case 1: { /* extGetPixelInformation */
++		if (args->structureOutput == NULL ||
++		    args->structureOutputSize < sizeof(SweetIOPixelInformation)) {
++			return kIOReturnBadArgument;
++		}
++		SweetIOPixelInformation *pi = (SweetIOPixelInformation *)args->structureOutput;
++		bzero(pi, sizeof(*pi));
++		pi->bytesPerRow = fFB->fRowBytes;
++		pi->bitsPerPixel = 32;
++		pi->pixelType = 2; /* kIORGBDirectPixels */
++		pi->componentCount = 3;
++		pi->bitsPerComponent = 8;
++		pi->componentMasks[0] = 0x00FF0000U;
++		pi->componentMasks[1] = 0x0000FF00U;
++		pi->componentMasks[2] = 0x000000FFU;
++		strlcpy(pi->pixelFormat, "--------RRRRRRRRGGGGGGGGBBBBBBBB", sizeof(pi->pixelFormat));
++		pi->activeWidth = fFB->fWidth;
++		pi->activeHeight = fFB->fHeight;
++		args->structureOutputSize = (uint32_t)sizeof(SweetIOPixelInformation);
++		return kIOReturnSuccess;
++	}
++	case 2: /* extGetCurrentDisplayMode */
++		if (args->scalarOutputCount >= 2) {
++			args->scalarOutput[0] = 1;
++			args->scalarOutput[1] = 0;
++		}
++		return kIOReturnSuccess;
++	case 3: /* extSetStartupDisplayMode */
++		return kIOReturnSuccess;
++	case 4: /* extSetDisplayMode */
++		fFB->pauseConsole();
++		return kIOReturnSuccess;
++	case 5: { /* extGetInformationForDisplayMode */
++		if (args->structureOutput == NULL ||
++		    args->structureOutputSize < sizeof(SweetIODisplayModeInformation)) {
++			return kIOReturnBadArgument;
++		}
++		size_t outSz = args->structureOutputSize;
++		size_t copySz = outSz < sizeof(SweetIOFBDisplayModeDescription)
++		    ? outSz : sizeof(SweetIOFBDisplayModeDescription);
++		bzero(args->structureOutput, copySz);
++		SweetIODisplayModeInformation *info =
++		    (SweetIODisplayModeInformation *)args->structureOutput;
++		info->nominalWidth = fFB->fWidth;
++		info->nominalHeight = fFB->fHeight;
++		info->refreshRate = 60U << 16;
++		info->maxDepthIndex = 0;
++		info->flags = 0x0200040fU;
++		info->imageWidth = 68;
++		info->imageHeight = 147;
++		args->structureOutputSize = (uint32_t)copySz;
++		return kIOReturnSuccess;
++	}
++	case 6: /* extGetDisplayModeCount */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 1;
++		}
++		return kIOReturnSuccess;
++	case 7: /* extGetDisplayModes */
++		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(int32_t)) {
++			return kIOReturnBadArgument;
++		}
++		*(int32_t *)args->structureOutput = 1;
++		args->structureOutputSize = (uint32_t)sizeof(int32_t);
++		return kIOReturnSuccess;
++	case 8: /* extGetVRAMMapOffset */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 0;
++		}
++		return kIOReturnSuccess;
++	case 9:  /* extSetBounds */
++	case 10: /* extSetNewCursor */
++	case 11: /* extSetGammaTable */
++	case 12: /* extSetCursorVisible */
++	case 13: /* extSetCursorPosition */
++	case 14: /* extAcknowledgeNotification */
++	case 15: /* extSetColorConvertTable */
++	case 16: /* extSetCLUTWithEntries */
++	case 20: /* extSetHibernateGammaTable */
++	case 21: /* extRestoreCDBlob */
++		return kIOReturnSuccess;
++	case 17: /* extValidateDetailedTiming */
++		if (args->structureInput != NULL && args->structureOutput != NULL &&
++		    args->structureOutputSize >= args->structureInputSize) {
++			memcpy(args->structureOutput, args->structureInput, args->structureInputSize);
++			args->structureOutputSize = args->structureInputSize;
++		}
++		return kIOReturnSuccess;
++	case 18: { /* extGetAttribute */
++		if (args->scalarInputCount < 1 || args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t attr = (uint32_t)args->scalarInput[0];
++		uint64_t val = 0;
++		switch (attr) {
++		case 0x63727372U: /* crsr */
++			val = 0;
++			break;
++		case 0x6d697272U: /* mirr */
++			val = 0x80000000ULL;
++			break;
++		case 0x6d726466U: /* mrdf */
++			val = 0;
++			break;
++		case 0x64737474U: /* dstt */
++		case 0x656e6162U: /* enab */
++		case 0x63656e61U: /* cena */
++		case 0x706f7772U: /* powr */
++		case 0x636f6c72U: /* colr */
++		case 0x636d6f64U: /* cmod */
++			val = 1;
++			break;
++		case 0x666c6773U: /* flgs */
++			val = 0x800ULL;
++			break;
++		case 0x77737570U: /* wsup */
++		case 0x77736368U: /* wsch */
++		case 0x77736564U: /* wsed */
++		case 0x63617064U: /* capd */
++		case 0x7672723fU: /* vrr? */
++		case 0x68646370U: /* hdcp */
++		case 0x73484443U: /* sHDC */
++			val = 0;
++			break;
++		default:
++			IOLog("SWEET IOFB: extGetAttribute unknown 0x%x\n", (unsigned)attr);
++			return kIOReturnUnsupported;
++		}
++		args->scalarOutput[0] = val;
++		return kIOReturnSuccess;
++	}
++	case 19: { /* extSetAttribute */
++		if (args->scalarInputCount >= 2 && fSetAttrLogged < 32) {
++			fSetAttrLogged++;
++			IOLog("SWEET IOFB: extSetAttribute 0x%x val=0x%llx\n",
++			    (unsigned)(uint32_t)args->scalarInput[0], args->scalarInput[1]);
++		}
++		return kIOReturnSuccess;
++	}
++	default:
++		ret = kIOReturnUnsupported;
++		return ret;
++	}
++}
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -80,7 +80,17 @@ const char * gIOKernelConfigTables =
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOHIDSystem;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOHIDSystem;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetIOFramebuffer;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetIOFramebuffer;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -20,7 +20,9 @@
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAdreno.cpp                                 optional iokitcpp
++iokit/Kernel/arm/SweetIOFramebuffer.cpp                          optional iokitcpp
++iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp                        optional iokitcpp
+ iokit/Kernel/arm/SweetNetwork.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
