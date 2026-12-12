@@ -210,11 +210,52 @@ jobs:
           PY
             sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist
           fi
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d.setdefault('MachServices', {})['com.apple.private.opendirectoryd.rpc'] = True
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist
+          fi
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d['StandardOutPath'] = '/dev/console'
+          d['StandardErrorPath'] = '/dev/console'
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist
+          fi
           # BaseSystem lacks /usr/bin/ssh-keygen; pre-generate host keys in /var/tmp where /etc/ssh symlinks point.
           for ktype in ed25519 rsa ecdsa; do
             sudo rm -f "$D/private/var/tmp/ssh_host_${ktype}_key" "$D/private/var/tmp/ssh_host_${ktype}_key.pub"
             sudo ssh-keygen -q -t "$ktype" -N "" -f "$D/private/var/tmp/ssh_host_${ktype}_key"
             sudo chmod 600 "$D/private/var/tmp/ssh_host_${ktype}_key"
+            sudo ln -sfn "../../var/tmp/ssh_host_${ktype}_key.pub" "$D/private/etc/ssh/ssh_host_${ktype}_key.pub"
+          done
+          grep -q '^sshd:' "$D/private/etc/passwd" || \
+            printf 'sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false\n' | sudo tee -a "$D/private/etc/passwd" >/dev/null
+          grep -q '^sshd:' "$D/private/etc/master.passwd" || \
+            printf 'sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false\n' | sudo tee -a "$D/private/etc/master.passwd" >/dev/null
+          grep -q '^sshd:' "$D/private/etc/group" || \
+            printf 'sshd:*:75:\n' | sudo tee -a "$D/private/etc/group" >/dev/null
+          sudo chmod 644 "$D/private/etc/passwd" "$D/private/etc/group"
+          sudo chmod 600 "$D/private/etc/master.passwd"
+          sudo chown 0:0 "$D/private/etc/passwd" "$D/private/etc/master.passwd" "$D/private/etc/group"
+          for sbdir in /mnt/macosroot/usr/share/sandbox /mnt/macosroot/System/Library/Sandbox/Profiles; do
+            sudo mkdir -p "$sbdir"
+            printf '(version 1)\n(allow default)\n' | sudo tee "$sbdir/com.openssh.sshd.sb" >/dev/null
+            sudo chmod 644 "$sbdir/com.openssh.sshd.sb"
+            sudo chown 0:0 "$sbdir/com.openssh.sshd.sb"
           done
           sudo tee "$D/private/etc/ssh/sshd_config.d/00-unixnu.conf" >/dev/null <<'SSHDCONF'
           HostKey /etc/ssh/ssh_host_ed25519_key
