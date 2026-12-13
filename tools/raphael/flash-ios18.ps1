@@ -132,11 +132,16 @@ if (-not $Yes) {
 # ---- flash --------------------------------------------------------------------------------------------------------
 if (-not $SkipRoot) {
     # descending: each piece seeks to its start with a leading DONT_CARE chunk (scripts/split_for_abl.py)
+    # -u: older fastboot clients (platform-tools 27.x, seen on raphael 2026-12-13) ERASE the whole partition before
+    # every flash when its partition-type is ext4/f2fs, which wipes the pieces already written. -u turns that off;
+    # any "erasing" line in the output still stops the run.
     for ($i = $order.Count - 1; $i -ge 0; $i--) {
         $p = $order[$i]
         Write-Host "flash userdata $($p.Name)"
-        & $Fastboot flash userdata $p.Path
-        if ($LASTEXITCODE -ne 0) { Stop-Flash "fastboot flash userdata $($p.Name) failed ($LASTEXITCODE): stop here, the root is incomplete" }
+        $r = Invoke-Fastboot @('-u', 'flash', 'userdata', $p.Path)
+        Write-Host $r.Text
+        if ($r.Text -match "(?i)erasing 'userdata'") { Stop-Flash "fastboot erased userdata before $($p.Name): the pieces cannot work this way, stop" }
+        if ($r.Code -ne 0 -or $r.Text -notmatch '(?m)^finished') { Stop-Flash "fastboot flash userdata $($p.Name) failed ($($r.Code)): stop here, the root is incomplete" }
     }
 }
 if ($Persistent) {
