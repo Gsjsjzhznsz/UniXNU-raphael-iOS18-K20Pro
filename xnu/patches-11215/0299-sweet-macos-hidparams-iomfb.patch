@@ -1,0 +1,237 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 71a211f..a9edde2 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -147,9 +147,11 @@ enum {
+ 	kSweetFBGetDisplaySize          = 8,
+ 	kSweetFBRequestPowerChange      = 12,
+ 	kSweetFBSetBrightnessCorrection = 50,    /* 0284: CoreBrightness/backboardd brightness, 0..10000 */
+-	kSweetFBIsMainDisplay           = 18,
+-	kSweetFBGetDotPitch             = 28,
+-	kSweetFBNotifications           = 72,
++	kSweetFBIsMainDisplay              = 18,
++	kSweetFBGetDotPitch                = 28,
++	kSweetFBGetDisplayArea             = 29,
++	kSweetFBNotifications              = 72,
++	kSweetFBCopyLayerDisplayedSurface  = 83,
+ };
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+@@ -4210,9 +4212,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
++	bool wroteStructOut = false;
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
++	case kSweetFBCopyLayerDisplayedSurface:
+ 		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
+ 		outCount = 1;
+ 		break;
+@@ -4271,6 +4275,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		out[0] = SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
++	case kSweetFBGetDisplayArea:
++		if (args->structureOutputDescriptor == NULL &&
++		    args->structureOutput != NULL &&
++		    args->structureOutputSize >= 8) {
++			uint32_t area[2] = { fFB->fLogicalW, fFB->fLogicalH };
++			memcpy(args->structureOutput, area, sizeof(area));
++			args->structureOutputSize = sizeof(area);
++			wroteStructOut = true;
++		}
++		break;
+ 	case kSweetFBNotifications:
+ 		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
+ 			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -4338,7 +4352,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = i < outCount ? out[i] : 0;
+ 	}
+-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++	if (!wroteStructOut && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
+diff --git a/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp b/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp
+index 9c0bd2b..1eed677 100644
+--- a/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp
++++ b/iokit/Kernel/arm/hid/SweetIOHIDSystem.cpp
+@@ -18,8 +18,12 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOKitKeys.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+ #include <string.h>
+@@ -92,6 +96,54 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOHIDUserClient, IOUserClient);
+ 
++static void
++sweet_hid_set_u64(OSDictionary *dict, const char *key, uint64_t val, unsigned bits)
++{
++	if (dict == NULL || key == NULL) {
++		return;
++	}
++	OSNumber *num = OSNumber::withNumber(val, bits);
++	if (num != NULL) {
++		dict->setObject(key, num);
++		num->release();
++	}
++}
++
++static void
++sweet_hid_merge_entry(OSDictionary *dst, const OSString *key, OSObject *val)
++{
++	const OSSymbol *sym = OSDynamicCast(OSSymbol, key);
++	if (sym != NULL) {
++		dst->setObject(sym, val);
++	} else {
++		dst->setObject(key, val);
++	}
++}
++
++static void
++sweet_hid_merge_dict(OSDictionary *dst, const OSDictionary *src)
++{
++	if (dst == NULL || src == NULL) {
++		return;
++	}
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(src);
++	if (it == NULL) {
++		return;
++	}
++	OSObject *keyObj;
++	while ((keyObj = it->getNextObject()) != NULL) {
++		const OSString *key = OSDynamicCast(OSString, keyObj);
++		if (key == NULL) {
++			continue;
++		}
++		OSObject *val = src->getObject(key);
++		if (val != NULL) {
++			sweet_hid_merge_entry(dst, key, val);
++		}
++	}
++	it->release();
++}
++
+ bool
+ IOHIDSystem::start(IOService *provider)
+ {
+@@ -113,8 +165,41 @@ IOHIDSystem::start(IOService *provider)
+ 	}
+ 	setProperty(kIOUserClientClassKey, "IOHIDUserClient");
+ 	setProperty("HIDIdleTime", 0ULL, 64);
+-	OSDictionary *params = OSDictionary::withCapacity(4);
++	OSDictionary *params = OSDictionary::withCapacity(20);
+ 	if (params != NULL) {
++		static const uint8_t emptyKeymap[16] = { 0 };
++		sweet_hid_set_u64(params, "HIDClickTime", 500000000ULL, 64);
++		OSNumber *clickX = OSNumber::withNumber(5ULL, 32);
++		OSNumber *clickY = OSNumber::withNumber(5ULL, 32);
++		if (clickX != NULL && clickY != NULL) {
++			OSArray *clickSpace = OSArray::withCapacity(2);
++			if (clickSpace != NULL) {
++				clickSpace->setObject(clickX);
++				clickSpace->setObject(clickY);
++				params->setObject("HIDClickSpace", clickSpace);
++				clickSpace->release();
++			}
++		}
++		OSSafeReleaseNULL(clickX);
++		OSSafeReleaseNULL(clickY);
++
++		sweet_hid_set_u64(params, "HIDInitialKeyRepeat", 500000000ULL, 64);
++		sweet_hid_set_u64(params, "HIDKeyRepeat", 83333333ULL, 64);
++		sweet_hid_set_u64(params, "HIDWaitCursorFrameInterval", 16666667ULL, 64);
++		sweet_hid_set_u64(params, "HIDPointerAcceleration", 0x10000ULL, 32);
++		sweet_hid_set_u64(params, "HIDScrollAcceleration", 0x10000ULL, 32);
++		sweet_hid_set_u64(params, "HIDPointerButtonMode", 2ULL, 32);
++		sweet_hid_set_u64(params, "HIDCapsLockState", 0ULL, 32);
++		sweet_hid_set_u64(params, "HIDNumLockState", 0ULL, 32);
++		sweet_hid_set_u64(params, "HIDPointerResolution", 0x1900000ULL, 32);
++		sweet_hid_set_u64(params, "HIDScrollResolution", 0x90000ULL, 32);
++		sweet_hid_set_u64(params, "HIDResetKeyboard", 0ULL, 32);
++		sweet_hid_set_u64(params, "HIDResetPointer", 0ULL, 32);
++		OSData *keymapData = OSData::withBytes(emptyKeymap, sizeof(emptyKeymap));
++		if (keymapData != NULL) {
++			params->setObject("HIDKeyMapping", keymapData);
++			keymapData->release();
++		}
+ 		setProperty("HIDParameters", params);
+ 		params->release();
+ 	}
+@@ -135,8 +220,51 @@ IOHIDSystem::free(void)
+ }
+ 
+ IOReturn
+-IOHIDSystem::setProperties(__unused OSObject *properties)
++IOHIDSystem::setProperties(OSObject *properties)
+ {
++	OSDictionary *props = OSDynamicCast(OSDictionary, properties);
++	if (props == NULL) {
++		return kIOReturnSuccess;
++	}
++
++	IOLockLock(fLock);
++	OSObject *curObj = copyProperty("HIDParameters");
++	OSDictionary *curDict = OSDynamicCast(OSDictionary, curObj);
++	unsigned int cap = (curDict != NULL ? curDict->getCount() : 16) + props->getCount() + 4;
++	OSDictionary *nextDict = (curDict != NULL)
++	    ? OSDictionary::withDictionary(curDict, cap)
++	    : OSDictionary::withCapacity(cap);
++	OSSafeReleaseNULL(curObj);
++
++	if (nextDict == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnNoMemory;
++	}
++
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++	if (it != NULL) {
++		OSObject *keyObj;
++		while ((keyObj = it->getNextObject()) != NULL) {
++			const OSString *key = OSDynamicCast(OSString, keyObj);
++			if (key == NULL) {
++				continue;
++			}
++			OSObject *val = props->getObject(key);
++			if (val == NULL) {
++				continue;
++			}
++			if (key->isEqualTo("HIDParameters")) {
++				sweet_hid_merge_dict(nextDict, OSDynamicCast(OSDictionary, val));
++			} else {
++				sweet_hid_merge_entry(nextDict, key, val);
++			}
++		}
++		it->release();
++	}
++
++	setProperty("HIDParameters", nextDict);
++	nextDict->release();
++	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -279,9 +407,9 @@ IOHIDUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
+ }
+ 
+ IOReturn
+-IOHIDUserClient::setProperties(__unused OSObject *properties)
++IOHIDUserClient::setProperties(OSObject *properties)
+ {
+-	return kIOReturnSuccess;
++	return (fOwner != NULL) ? fOwner->setProperties(properties) : kIOReturnSuccess;
+ }
+ 
+ IOReturn
