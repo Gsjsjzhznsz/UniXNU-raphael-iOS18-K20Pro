@@ -1,5 +1,10 @@
 # Flashing the iOS root (HFS+) to raphael
 
+> **Full-partition root (this copy, `ios18-root.yml` size `215437m`): do NOT run `make_dense.py`.** It would expand the
+> ~190 GiB of zero FILL chunks into a ~210 GiB file. `img2simg.py` never emits DONT_CARE (zero blocks are FILL, which
+> the bootloader writes), so the "stale blocks" problem below does not arise: go straight to `split_for_abl.py` →
+> `verify_pieces.py`, then `tools/raphael/flash-ios18.ps1`. See `docs/STORAGE-AND-PERSISTENCE.md`.
+
 > Written for the iOS 16.7.16 root (branch `ios16-sweet`). The same scripts (`scripts/make_dense.py`, `split_for_abl.py`,
 > `verify_pieces.py`, `flash-root.sh`) flashed the iOS 18.7.8 root built by Renegade; see [docs/IOS18.md](docs/IOS18.md).
 

@@ -321,6 +321,23 @@ def mac_user_pubkey():
     return None, None
 
 
+def ssh_pubkey():
+    """(source, key line) of the ONE public key root's authorized_keys gets, or (None, None) for no SSH login at all:
+    $RENEGADE_SSH_PUBKEY (the key text itself; CI passes the workflow's ssh_pubkey input) if set, else the build user's
+    own ~/.ssh public key (local builds). No key is ever taken from the repository."""
+    env = os.environ.get('RENEGADE_SSH_PUBKEY', '').strip()
+    if not env:
+        if os.environ.get('GITHUB_ACTIONS') == 'true':      # a CI runner's own keys are nobody's: no fallback there
+            return None, None
+        return mac_user_pubkey()
+    if 'PRIVATE' in env:
+        sys.exit('RENEGADE_SSH_PUBKEY looks like a PRIVATE key: give the .pub line only')
+    line = env.splitlines()[0].strip()
+    if not line.split()[0].startswith(('ssh-', 'ecdsa-', 'sk-')):
+        sys.exit('RENEGADE_SSH_PUBKEY is not an OpenSSH public key line: %r' % line[:40])
+    return 'RENEGADE_SSH_PUBKEY', line
+
+
 def host_exe(out, name):
     """Host-side helper of tools/ssh/build.sh that runs on THIS machine: NAME-mac on macOS, NAME-linux (a prebuilt
     artifact) on Linux. None if absent."""
@@ -382,10 +399,7 @@ def ssh(root):
         print('ssh: skipped, not built (run tools/ssh/build.sh):', ', '.join(os.path.basename(p) for p in missing))
         note_skip('ssh (dropbear, dash, toybox)', not_built('tools/ssh/build.sh') + ': ' + ', '.join(os.path.basename(p) for p in missing))
         return
-    keyfile, key = mac_user_pubkey()
-    if key is None:
-        print('ssh: skipped, no public key (~/.ssh/id_ed25519.pub) for the Mac user')
-        return
+    keyfile, key = ssh_pubkey()
     bindir = os.path.join(root, 'usr/local/bin')
     install_file(os.path.join(out, 'dropbear'), os.path.join(bindir, 'dropbear'))
     for n in ('dropbearkey', 'scp'):
@@ -419,20 +433,32 @@ def ssh(root):
     if entry is None or entry.split(':')[-2:] != ['/var/root', '/bin/sh']:
         print('warning: root entry in /private/etc/passwd is not ...:/var/root:/bin/sh:', entry)
 
-    # authorized_keys (public key only), root-owned, strict modes
+    # authorized_keys: exactly ONE key, the builder's own (see ssh_pubkey), root-owned, strict modes. Whatever an older
+    # image held there is replaced, not merged, so no earlier key survives a rebuild or `renegade update`.
     d = os.path.join(root, 'private/var/root/.ssh')
+    ak = os.path.join(d, 'authorized_keys')
+    jpath = '/System/Library/LaunchDaemons/%s.plist' % DROPBEAR_LABEL
+    lpath = os.path.join(root, 'System/Library/xpc/launchd.plist')
+    if key is None:
+        if os.path.lexists(ak):
+            os.remove(ak)
+        if os.path.lexists(os.path.join(root, jpath.lstrip('/'))):
+            os.remove(os.path.join(root, jpath.lstrip('/')))
+        st = os.stat(lpath)
+        plist = load(lpath)
+        if plist.get('LaunchDaemons', {}).pop(jpath, None) is not None:
+            save(lpath, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+        print('ssh: no public key given (RENEGADE_SSH_PUBKEY or the build user\'s ~/.ssh/*.pub): no authorized_keys and '
+              'no dropbear job, so nothing listens on port 22 (the binaries and /bin/sh are installed)')
+        return
     os.makedirs(d, exist_ok=True)
     os.chown(d, 0, 0)
     os.chmod(d, 0o700)
-    ak = os.path.join(d, 'authorized_keys')
-    have = open(ak).read().splitlines() if os.path.exists(ak) else []
-    if key not in have:
-        have.append(key)
     with open(ak, 'w') as f:
-        f.write('\n'.join(have) + '\n')
+        f.write(key + '\n')
     os.chown(ak, 0, 0)
     os.chmod(ak, 0o600)
-    print('ssh: authorized_keys <-', keyfile)
+    print('ssh: authorized_keys = 1 key from', keyfile)
 
     # host keys, generated on the Mac with the same-source dropbearkey; kept if present
     kd = os.path.join(root, 'private/etc/dropbear')
@@ -469,10 +495,8 @@ def ssh(root):
                                (['-r', DROPBEAR_KEY] if os.path.exists(os.path.join(root, DROPBEAR_KEY.lstrip('/'))) else ['-R']),
            'RunAtLoad': True, 'KeepAlive': True, 'UserName': 'root',
            'StandardErrorPath': '/dev/console'}
-    jpath = '/System/Library/LaunchDaemons/%s.plist' % DROPBEAR_LABEL
     os.makedirs(os.path.join(root, os.path.dirname(jpath).lstrip('/')), exist_ok=True)
     save(os.path.join(root, jpath.lstrip('/')), job, 0, 0, 0o644, plistlib.FMT_XML)
-    lpath = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(lpath)
     plist = load(lpath)
     plist['LaunchDaemons'][jpath] = job

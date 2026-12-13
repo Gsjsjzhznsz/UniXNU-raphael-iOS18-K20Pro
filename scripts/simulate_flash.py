@@ -60,13 +60,20 @@ def read_chunks(path):
     for _ in range(nch):
         f.seek(pos)
         t, _res, a, b = struct.unpack("<HHII", f.read(CHUNK_HDR_SZ))
-        if t in (CHUNK_FILL, CHUNK_DONT_CARE):
+        fill = None
+        if t == CHUNK_FILL:
+            # header + a 4-byte fill value (16 bytes, it was read as 12 before), written a times over
+            if b != CHUNK_HDR_SZ + 4:
+                raise SystemExit("%s: FILL chunk of %d bytes" % (path, b))
+            blocks, nbytes = a, b
+            fill = struct.unpack("<I", f.read(4))[0]
+        elif t == CHUNK_DONT_CARE:
             blocks, nbytes = a, CHUNK_HDR_SZ
         elif b - CHUNK_HDR_SZ == a * blk:
             blocks, nbytes = a, b
         else:
             raise SystemExit("%s: chunk is neither field order" % path)
-        out.append((t, blocks, nbytes, pos + CHUNK_HDR_SZ))
+        out.append((t, blocks, nbytes, pos + CHUNK_HDR_SZ, fill))
         pos += nbytes
     f.close()
     return blk, tot, out
@@ -95,7 +102,9 @@ def main():
             total_blocks = tot
         cursor = None
         wrote = 0
-        for (t, blocks, nbytes, off) in chunks:
+        for (t, blocks, nbytes, off, fill) in chunks:
+            if t == CHUNK_FILL and fill != 0:
+                raise SystemExit("%s: FILL with value %#x (only zero fill is produced)" % (name, fill))
             if t == CHUNK_DONT_CARE:
                 if cursor is None:
                     # the piece's leading DONT_CARE states its absolute start
@@ -116,7 +125,10 @@ def main():
                 raise SystemExit("%s: block %d is written twice"
                                  % (name, cursor + int(np.argmax(prev != -1))))
             owner[cursor:cursor + blocks] = pi
-            foff[cursor:cursor + blocks] = off + np.arange(blocks, dtype=np.int64) * blk
+            if t == CHUNK_FILL:
+                foff[cursor:cursor + blocks] = -1     # zero-filled by the device, no bytes in the piece
+            else:
+                foff[cursor:cursor + blocks] = off + np.arange(blocks, dtype=np.int64) * blk
             wrote += blocks
             cursor += blocks
         print("  %-12s wrote %d blocks" % (name, wrote))
@@ -131,12 +143,28 @@ def main():
         foff = np.concatenate([foff, np.zeros(grow, dtype=np.int64)])
 
     src_raw = 0
+    src_fill = 0
     written = int(np.count_nonzero(owner != -1))
     problems = 0
     cursor = 0
-    for (t, blocks, nbytes, off) in chunks:
+    for (t, blocks, nbytes, off, fill) in chunks:
+        if t == CHUNK_FILL:
+            # the device must zero-fill exactly these blocks (FILL is a write, unlike DONT_CARE)
+            src_fill += blocks
+            if fill != 0:
+                print("  block %d: source FILL value %#x (only zero is handled)" % (cursor, fill))
+                problems += 1
+            seg = owner[cursor:cursor + blocks]
+            if np.any(seg == -1):
+                print("  block %d: zero-filled in the source, not written by any piece" % (cursor + int(np.argmax(seg == -1))))
+                problems += 1
+            elif np.any(foff[cursor:cursor + blocks] != -1):
+                print("  block %d: zero-filled in the source, raw data in the piece" % cursor)
+                problems += 1
+            cursor += blocks
+            continue
         if t != CHUNK_RAW:
-            # DONT_CARE / FILL: the source has no data here, so the device
+            # DONT_CARE: the source has no data here, so the device
             # must not have written it either (DONT_CARE is a seek).
             got = owner[cursor:cursor + blocks]
             if np.any(got != -1):
@@ -162,6 +190,11 @@ def main():
             problems += 1
             cursor += blocks
             continue
+        if np.any(foff[cursor:cursor + blocks] == -1):
+            print("  block %d: raw data in the source, zero-filled by a piece" % cursor)
+            problems += 1
+            cursor += blocks
+            continue
 
         pname = names[len(names) - 1 - int(owners[0])]
         ppath = os.path.join(a.pieces, pname)
@@ -176,9 +209,9 @@ def main():
         cursor += blocks
 
     print()
-    print("source raw blocks: %d, device written blocks: %d" % (src_raw, written))
-    if written != src_raw:
-        print("!! block counts differ: %d written vs %d in the source" % (written, src_raw))
+    print("source raw blocks: %d, zero-filled blocks: %d, device written blocks: %d" % (src_raw, src_fill, written))
+    if written != src_raw + src_fill:
+        print("!! block counts differ: %d written vs %d in the source" % (written, src_raw + src_fill))
         problems += 1
     if problems:
         raise SystemExit("SIMULATION FAILED (%d problem(s))" % problems)

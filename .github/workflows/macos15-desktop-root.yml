@@ -452,10 +452,12 @@ jobs:
           UseDNS no
           SSHDCONF
           sudo chmod 644 "$M/private/etc/ssh/sshd_config.d/00-unixnu.conf"
-          sudo install -m 600 "$GITHUB_WORKSPACE/tools/raphael/chlorophyll/prebuilt/id_ed25519.pub" \
-            "$M/private/var/root/.ssh/authorized_keys"
+          # No key is built in: only the ssh_pubkey input (your own key), else no authorized_keys at all.
+          sudo rm -f "$M/private/var/root/.ssh/authorized_keys"
           if [ -n "${SSH_PUBKEY:-}" ]; then
-            printf '%s\n' "$SSH_PUBKEY" | sudo tee -a "$M/private/var/root/.ssh/authorized_keys" >/dev/null
+            sudo mkdir -p "$M/private/var/root/.ssh"
+            printf '%s\n' "$SSH_PUBKEY" | head -1 | sudo tee "$M/private/var/root/.ssh/authorized_keys" >/dev/null
+            sudo chmod 600 "$M/private/var/root/.ssh/authorized_keys"
           fi
           for sbdir in "$M/usr/share/sandbox" "$M/System/Library/Sandbox/Profiles"; do
             sudo mkdir -p "$sbdir"

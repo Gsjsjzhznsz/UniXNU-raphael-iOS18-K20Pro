@@ -62,7 +62,14 @@ def index(path):
         t, _res, a, b = struct.unpack("<HHII", f.read(12))
         # ABL order: a = blocks, b = bytes.  Try that first, then the AOSP order,
         # so this tool also eats images built by stock mksimg/linux tools.
-        if t in (CHUNK_FILL, CHUNK_DONT_CARE):
+        if t == CHUNK_FILL:
+            # header + the 4-byte fill value (16 bytes); blocks/bytes in either field order. This was 12, which
+            # misread every chunk after a FILL: images only ever came here after make_dense.py (no FILL left), but a
+            # root built to the size of the whole partition is mostly FILL and is split without densifying.
+            tsz, csz = (a, b) if b == CHUNK_HDR_SZ + 4 else (b, a)
+            if csz != CHUNK_HDR_SZ + 4:
+                raise SystemExit("%s: chunk %d: FILL chunk of %d bytes" % (path, i, csz))
+        elif t == CHUNK_DONT_CARE:
             csz = CHUNK_HDR_SZ
             tsz = a if a else b
         elif b - CHUNK_HDR_SZ == a * blk:
@@ -71,7 +78,7 @@ def index(path):
             tsz, csz = b, a
         else:
             raise SystemExit("%s: chunk %d is neither field order" % (path, i))
-        if csz < CHUNK_HDR_SZ or (csz - CHUNK_HDR_SZ) % blk:
+        if csz < CHUNK_HDR_SZ or (t != CHUNK_FILL and (csz - CHUNK_HDR_SZ) % blk):
             raise SystemExit("%s: chunk %d bad size %d" % (path, i, csz))
         chunks.append((t, tsz, csz, pos))
         pos += csz

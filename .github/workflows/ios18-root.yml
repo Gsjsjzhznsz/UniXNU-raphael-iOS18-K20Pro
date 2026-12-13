@@ -8,15 +8,24 @@ on:
   workflow_dispatch:
     inputs:
       size:
-        description: Root image size passed to Renegade
+        description: Root image size passed to Renegade (whole userdata minus 16 MiB; 20g = the old small root)
         required: false
-        default: "20g"
+        # This phone's userdata: fastboot getvar partition-size:userdata = 0x3499DBF000 (225,919,627,264 B,
+        # 210.4 GiB, the 256 GB model). (that - 16 MiB) / 1 MiB = 215437 -> 210.39 GiB of HFS+, so iOS sees the
+        # whole partition. The HFS+ root is NOT journaled (tools/renegade/README.md), so it cannot be grown later on
+        # the phone (hfs_extendfs needs a journal): it has to be built at this size. The free space costs nothing:
+        # hfs_trim + img2simg turn it into zero FILL chunks (<= 1 GiB each) that the device writes itself.
+        default: "215437m"
       jobs:
         description: Parallel copy jobs (empty = nproc)
         required: false
         default: ""
       gpu_firmware_url:
         description: Release tag or directory URL with the GPU firmware (empty = skip)
+        required: false
+        default: ""
+      ssh_pubkey:
+        description: YOUR OWN OpenSSH public key for root over the USB link (empty = no SSH login at all)
         required: false
         default: ""
 
@@ -107,6 +116,10 @@ jobs:
           ls -l bgmtl-env.dylib
 
       - name: Build the root image
+        env:
+          # SSH: no key is built in. root_tweaks18.ssh() puts ONLY this key (the ssh_pubkey input) into
+          # /var/root/.ssh/authorized_keys; without one, dropbear is installed but not started.
+          RENEGADE_SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
         run: |
           set -euo pipefail
           JOBS="${{ inputs.jobs }}"
@@ -116,15 +129,12 @@ jobs:
           # on the Adreno 640 instead of the CPU.
           export RENEGADE_BGMTL_DIR="$PWD/tools/raphael/chlorophyll/prebuilt"
           ls -l "$RENEGADE_BGMTL_DIR"
-          # Dropbear key for this project (the public half only): the root image gets it in /var/root/.ssh/authorized_keys.
-          mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-          install -m 644 tools/raphael/chlorophyll/prebuilt/id_ed25519.pub "$HOME/.ssh/id_ed25519.pub"
           # Linux builds the image through a loop device and mount(8): run as root.
           # SWEET_QUIET=1: Renegade quiet() drops the crash-looping cryptexd job (libimage4 panics
           # "failed to get manifest properties" without ADT /chosen/manifest-properties) and throttles
           # the daemons that respawn every few seconds (mobileactivationd, fairplayd.H2, ...). Without
           # it ReportCrash + osanalyticshelper burn two cores on this image.
-          sudo -E env SWEET_QUIET=1 RENEGADE_BGMTL_DIR="$RENEGADE_BGMTL_DIR" bash tools/renegade/renegade root --delete-sources --size "${{ inputs.size }}" --jobs "$JOBS" 2>&1 | tail -80
+          sudo -E env SWEET_QUIET=1 RENEGADE_BGMTL_DIR="$RENEGADE_BGMTL_DIR" RENEGADE_SSH_PUBKEY="$RENEGADE_SSH_PUBKEY" bash tools/renegade/renegade root --delete-sources --size "${{ inputs.size }}" --jobs "$JOBS" 2>&1 | tail -80
           sudo chown -R "$USER" research
           find -L research -maxdepth 4 -name '*.img' -o -maxdepth 3 -name '*.simg' | while read -r f; do
             ls -l "$f"; sha256sum "$f"
@@ -204,24 +214,31 @@ jobs:
           sudo umount /mnt/comp
           sudo losetup -d "$DEV"
 
-      - name: Inject the SSH public key into the root image
+      - name: Set root's authorized_keys to the ssh_pubkey input only (or remove it)
         if: always()
+        env:
+          SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
         run: |
           set -euo pipefail
           RAW=$(find -L research -name '*.img' -type f -size +10G | head -1)
           [ -n "$RAW" ] || { echo "no raw root image"; exit 1; }
-          KEY="$HOME/.ssh/id_ed25519.pub"
-          [ -f "$KEY" ] || { echo "no public key staged in $KEY"; exit 1; }
+          case "$SSH_PUBKEY" in *PRIVATE*) echo "ssh_pubkey looks like a PRIVATE key: refusing"; exit 1;; esac
           sudo mkdir -p /mnt/ssh
           sudo modprobe hfsplus
           DEV=$(sudo losetup --find --show "$RAW")
           sudo mount -t hfsplus -o rw,force "$DEV" /mnt/ssh
-          sudo mkdir -p /mnt/ssh/private/var/root/.ssh
-          sudo cp "$KEY" /mnt/ssh/private/var/root/.ssh/authorized_keys
-          sudo chown -R 0:0 /mnt/ssh/private/var/root/.ssh
-          sudo chmod 700 /mnt/ssh/private/var/root/.ssh
-          sudo chmod 600 /mnt/ssh/private/var/root/.ssh/authorized_keys
-          echo "== authorized_keys now:"; sudo cat /mnt/ssh/private/var/root/.ssh/authorized_keys
+          AK=/mnt/ssh/private/var/root/.ssh/authorized_keys
+          if [ -n "$SSH_PUBKEY" ]; then
+            sudo mkdir -p /mnt/ssh/private/var/root/.ssh
+            printf '%s\n' "$SSH_PUBKEY" | head -1 | sudo tee "$AK" >/dev/null
+            sudo chown -R 0:0 /mnt/ssh/private/var/root/.ssh
+            sudo chmod 700 /mnt/ssh/private/var/root/.ssh
+            sudo chmod 600 "$AK"
+            echo "== authorized_keys now (your key only):"; sudo cat "$AK"
+          else
+            sudo rm -f "$AK"
+            echo "== no ssh_pubkey given: no authorized_keys, nobody can log in over SSH"
+          fi
           sync
           sudo umount /mnt/ssh
           sudo losetup -d "$DEV"

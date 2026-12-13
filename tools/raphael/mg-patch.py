@@ -1,29 +1,40 @@
 #!/usr/bin/env python3
-"""Patch the on-device MobileGestalt cache so a non-island iPhone identity reports
-Dynamic Island capability.
-
-The iOS 18 userland carries the key `DeviceSupportsDynamicIsland` (found in SpringBoard /
-UIKit strings of the 22H352 dyld cache) and SpringBoard picks the island status bar shape
-from it. MobileGestalt answers it from the device identity (`D22` / iPhone11,8 here), so on
-our port it is false and SpringBoard draws the notch (XR) status bar instead.
+"""Patch the on-device MobileGestalt cache (CacheExtra overrides).
 
 MobileGestalt caches its answers in
   /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/
     Library/Caches/com.apple.MobileGestalt.plist
-under `CacheExtra`. Rewriting one key there is the smallest, fully reversible override:
-delete the plist (or `--revert`) and MobileGestalt regenerates the stock answers.
+and a key placed in `CacheExtra` wins over the computed answer. The keys there are OBFUSCATED:
+base64(md5("MGCopyAnswer" + name)) without the "==" padding, e.g. ProductType -> h9jDsbgj7xIVeIQ8S3/X3Q and
+ArtworkTraits -> oPeik/9e8lQWMszEjbPzng. This tool takes the plain names and writes the obfuscated keys (--raw writes
+KEY as given). Delete the plist and MobileGestalt regenerates the stock answers.
 
 usage:
-  mg-patch.py IN.plist OUT.plist KEY=VALUE [KEY=VALUE ...]
-  mg-patch.py --show IN.plist
+  mg-patch.py IN.plist OUT.plist SPEC [SPEC ...]
+  mg-patch.py --show IN.plist [NAME ...]
+  mg-patch.py --key NAME [NAME ...]          print the obfuscated key of each name
 
-VALUE is 1/0/true/false. Existing keys are only changed when the value differs, everything
-else in the plist (CacheData/CacheVersion and the other CacheExtra keys) is preserved.
+SPEC is NAME=VALUE or NAME.SUBKEY=VALUE (a key inside a dictionary answer, e.g.
+ArtworkTraits.ArtworkDeviceSubType=int:2796). VALUE: 1/0/true/false -> boolean, int:N -> integer, str:TEXT -> string,
+anything else -> string. Everything else in the plist (CacheData, CacheVersion, other CacheExtra keys) is preserved.
 """
+import base64
+import hashlib
 import plistlib
+import re
 import sys
 
 CACHE_EXTRA = 'CacheExtra'
+RAW = '--raw' in sys.argv
+if RAW:
+    sys.argv.remove('--raw')
+
+
+def obfuscate(name):
+    """The CacheExtra key MobileGestalt uses for the answer NAME (a name that already is a 22-char key is kept)."""
+    if RAW or re.fullmatch(r'[A-Za-z0-9+/]{22}', name):
+        return name
+    return base64.b64encode(hashlib.md5(('MGCopyAnswer' + name).encode()).digest()).decode().rstrip('=')
 
 
 def load(path):
@@ -41,24 +52,34 @@ def parse_value(text):
         return True
     if text in ('0', 'false', 'False', 'no'):
         return False
+    if text.startswith('int:'):
+        return int(text[4:], 0)
+    if text.startswith('str:'):
+        return text[4:]
     return text
 
 
-def show(path):
+def show(path, names):
     plist = load(path)
     extra = plist.get(CACHE_EXTRA, {})
-    keys = sys.argv[3:] or ['DeviceSupportsDynamicIsland']
+    names = names or ['ProductType', 'HWModelStr', 'marketing-name', 'ArtworkDeviceProductDescription',
+                      'ArtworkTraits', 'DeviceSupportsDynamicIsland']
     print('cache keys: %s' % ', '.join(sorted(plist)))
     print('CacheExtra keys: %d' % len(extra))
-    for k in keys:
-        print('  %-40s %r' % (k, extra.get(k, '<unset>')))
+    for n in names:
+        k = obfuscate(n)
+        print('  %-34s %-24s %r' % (n, k, extra.get(k, '<unset>')))
 
 
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == '--key':
+        for n in sys.argv[2:]:
+            print('%-34s %s' % (n, obfuscate(n)))
+        return
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     if sys.argv[1] == '--show':
-        show(sys.argv[2])
+        show(sys.argv[2], sys.argv[3:])
         return
     src, dst = sys.argv[1], sys.argv[2]
     plist = load(src)
@@ -68,13 +89,26 @@ def main():
     changed = []
     for spec in sys.argv[3:]:
         if '=' not in spec:
-            sys.exit('expected KEY=VALUE, got %r' % spec)
-        key, _, text = spec.partition('=')
+            sys.exit('expected NAME=VALUE, got %r' % spec)
+        name, _, text = spec.partition('=')
         value = parse_value(text)
-        old = extra.get(key, '<unset>')
-        if old != value:
-            extra[key] = value
-            changed.append('%s: %r -> %r' % (key, old, value))
+        top, _, sub = name.partition('.')
+        key = obfuscate(top)
+        if sub:
+            d = extra.get(key)
+            if d is None:
+                d = extra[key] = {}
+            if not isinstance(d, dict):
+                sys.exit('%s (%s) is not a dictionary answer' % (top, key))
+            old = d.get(sub, '<unset>')
+            if old != value:
+                d[sub] = value
+                changed.append('%s.%s [%s]: %r -> %r' % (top, sub, key, old, value))
+        else:
+            old = extra.get(key, '<unset>')
+            if old != value:
+                extra[key] = value
+                changed.append('%s [%s]: %r -> %r' % (name, key, old, value))
     if not changed:
         print('nothing to change (already set)')
     for line in changed:

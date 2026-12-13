@@ -30,6 +30,7 @@ on:
       - "xnu/patches-11215/**"
       - "wifi/lx/**"
       - "tools/mk-ath10k.py"
+      - "tools/geoblock/**"
       - ".github/workflows/xnu.yml"
 
 concurrency:
@@ -88,6 +89,13 @@ jobs:
           # ... and the Wi-Fi glue (0290): the sources stay next to their stage script.
           cp xnu/patches-11215/hakios.*.c xnu/patches-11215/hakios.*.h 'dxb/patches/15.0/'
           cp xnu/patches-11215/raphael_io80211_stub.cpp 'dxb/patches/15.0/'
+          # ... and the mainland-China IP filter (0302): its table is generated now from APNIC's delegated
+          # statistics (HTTPS + the MD5 APNIC publishes, sanity limits); a failure here stops the build.
+          python3 tools/geoblock/mk_geoblock_cn.py --fetch --out xnu/patches-11215/sweet_geoblock_cn.h
+          cp xnu/patches-11215/sweet_geoblock.c xnu/patches-11215/sweet_geoblock.h \
+            xnu/patches-11215/sweet_geoblock_match.h xnu/patches-11215/sweet_geoblock_cn.h 'dxb/patches/15.0/'
+          # ... and the USB phone control (0303: reboot / bootloader / recovery / power off over the USB link).
+          cp xnu/patches-11215/sweet_usbctl.c xnu/patches-11215/sweet_usbctl.h 'dxb/patches/15.0/'
           PDIR=dxb/patches/15.0
           # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
