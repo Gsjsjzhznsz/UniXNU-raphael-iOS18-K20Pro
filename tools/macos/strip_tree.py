@@ -30,37 +30,65 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'renegade'))
 import pacstrip  # noqa: E402
 
-MAGICS = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
-MH_KEXT_BUNDLE = 11
+MAGICS = {b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
+CPU_TYPE_ARM64 = 0x0100000C
+SKIP_SIGN_FTYPES = {1, 4, 10, 11, 12}  # MH_OBJECT, MH_CORE, MH_DSYM, MH_KEXT_BUNDLE, MH_FILESET
 CRITICAL = ('usr/lib/dyld', 'sbin/launchd', 'bin/sh', 'usr/libexec/xpcproxy')
+
+
+def _arm64_slices(buf):
+    """Return validated byte offsets of 64-bit ARM64/ARM64e Mach-O slices in buf."""
+    if len(buf) < 32:
+        return []
+    magic_be = struct.unpack_from('>I', buf, 0)[0]
+    if magic_be in (pacstrip.FAT_MAGIC, pacstrip.FAT_MAGIC_64):
+        nfat = struct.unpack_from('>I', buf, 4)[0]
+        if nfat == 0 or nfat > 16:  # Reject Java .class files starting with 0xCAFEBABE.
+            return []
+        stride = 20 if magic_be == pacstrip.FAT_MAGIC else 32
+        if len(buf) < 8 + nfat * stride:
+            return []
+        candidates = list(pacstrip.slices(buf))
+    else:
+        candidates = [0]
+
+    valid = []
+    for base in candidates:
+        if base + 32 <= len(buf) and buf[base:base + 4] == b'\xcf\xfa\xed\xfe':
+            cputype = struct.unpack_from('<i', buf, base + 4)[0]
+            if cputype == CPU_TYPE_ARM64:
+                valid.append(base)
+    return valid
 
 
 def rewrite(path):
     """PAC-strip the code in place (no signing yet)."""
     buf = bytearray(open(path, 'rb').read())
     counts, fj = Counter(), []
-    for base in pacstrip.slices(buf):
+    for base in _arm64_slices(buf):
         pacstrip.process_slice(buf, base, True, False, os.path.basename(path), counts, fj)
     with open(path, 'wb') as f:
         f.write(buf)
     return counts
 
 
-def is_kext(path):
-    with open(path, 'rb') as f:
-        head = f.read(16)
-    if head[:4] != b'\xcf\xfa\xed\xfe':
-        return False
-    return struct.unpack_from('<I', head, 12)[0] == MH_KEXT_BUNDLE
-
-
 def _process_one(path):
     """Rewrite PAC words and ad-hoc re-sign a single Mach-O file."""
     try:
-        # pacstrip.sign() only re-signs: the 4-byte-for-4-byte rewrite is
-        # process_slice, the same call its CLI main() makes before signing.
-        rewrite(path)
-        if is_kext(path):
+        buf = bytearray(open(path, 'rb').read())
+        arm_slices = _arm64_slices(buf)
+        if not arm_slices:
+            return 'skipped_noarch', path, None
+        counts, fj = Counter(), []
+        skip_sign = False
+        for base in arm_slices:
+            ftype = struct.unpack_from('<I', buf, base + 12)[0]
+            if ftype in SKIP_SIGN_FTYPES:
+                skip_sign = True
+            pacstrip.process_slice(buf, base, True, False, os.path.basename(path), counts, fj)
+        with open(path, 'wb') as f:
+            f.write(buf)
+        if skip_sign:
             return 'unsigned', path, None
         pacstrip.sign(path)
         return 'stripped', path, None
@@ -74,7 +102,7 @@ def residual(path):
     """How many words in PATH pacstrip would still rewrite."""
     buf = open(path, 'rb').read()
     n = 0
-    for base in pacstrip.slices(bytearray(buf)):
+    for base in _arm64_slices(bytearray(buf)):
         # walk the same way pacstrip does, counting only rewritable words
         for w in struct.unpack_from('<%dI' % ((len(buf) - base) // 4), buf, base):
             if (w >> 24) in pacstrip.PREFIX:
@@ -121,7 +149,7 @@ def main():
         # Resolve/download pinned ldid once before spawning workers so parallel jobs never race.
         pacstrip.rplat.prepare_signer()
 
-    n = unsigned = fail = 0
+    n = unsigned = skipped = fail = 0
     if jobs > 1 and len(targets) > 1:
         with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
             for status, _, msg in pool.map(_process_one, targets, chunksize=16):
@@ -129,16 +157,19 @@ def main():
                     n += 1
                 elif status == 'unsigned':
                     unsigned += 1
+                elif status == 'skipped_noarch':
+                    skipped += 1
                 else:
                     fail += 1
                     print(msg)
     else:
-        for path in targets:
-            status, _, msg = _process_one(path)
+        for status, _, msg in map(_process_one, targets):
             if status == 'stripped':
                 n += 1
             elif status == 'unsigned':
                 unsigned += 1
+            elif status == 'skipped_noarch':
+                skipped += 1
             else:
                 fail += 1
                 print(msg)
@@ -150,7 +181,7 @@ def main():
             r = residual(p)
             res += r
             print(f'residual {rel}: {r}')
-    print(f'stripped={n} unsigned={unsigned} failed={fail} dedup_skipped={dedup} residual={res}')
+    print(f'stripped={n} unsigned={unsigned} skipped_noarch={skipped} failed={fail} dedup_skipped={dedup} residual={res}')
     return 1 if fail else 0          # residual is informational: LDRAA/LDRAB words in data ranges
 
 

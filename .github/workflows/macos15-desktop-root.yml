@@ -511,9 +511,9 @@ jobs:
           os.chmod(kcp, 0o600)
           PY
 
-          grep -q '^macos:' "$M/private/etc/passwd" || \
+          sudo grep -q '^macos:' "$M/private/etc/passwd" || \
             printf 'macos:*:501:20:macOS:/Users/macos:/bin/zsh\n' | sudo tee -a "$M/private/etc/passwd" >/dev/null
-          grep -q '^macos:' "$M/private/etc/master.passwd" || \
+          sudo grep -q '^macos:' "$M/private/etc/master.passwd" || \
             printf 'macos:*:501:20::0:0:macOS:/Users/macos:/bin/zsh\n' | sudo tee -a "$M/private/etc/master.passwd" >/dev/null
 
           # Host keys + authorized_keys + sshd config
@@ -612,8 +612,9 @@ jobs:
                   d['StandardErrorPath'] = '/dev/console'
                   env = dict(d.get('EnvironmentVariables') or {})
                   env['CA_DISABLE_FRAMEBUFFER_COMPRESSION'] = '1'
+                  env['CA_DISABLE_DIRTY_REGIONS'] = '1'
                   env['BGMTL_SYNC'] = '1'
-                  env['BGMTL_TRACE'] = '1'
+                  env.pop('BGMTL_TRACE', None)
                   d['EnvironmentVariables'] = env
                   changed = True
               if bn == 'com.apple.cryptexd.plist':
@@ -646,8 +647,8 @@ jobs:
               os.chmod(pp, 0o644)
           PY
 
-          test -f "$M/private/var/db/dslocal/nodes/Default/users/macos.plist"
-          test -f "$M/private/var/db/.AppleSetupDone"
+          sudo test -f "$M/private/var/db/dslocal/nodes/Default/users/macos.plist"
+          sudo test -f "$M/private/var/db/.AppleSetupDone"
 
       - name: Stage D — PAC-strip arm64e userland & dyld_shared_cache_arm64e
         run: |
@@ -681,10 +682,10 @@ jobs:
           ls -lh "$WORK/macos15-desktop.img"
           sha256sum "$WORK/macos15-desktop.img"
 
-          mkdir -p /tmp/upload
-          zstd -q -T0 -6 "$WORK/macos15-desktop.img" -o /tmp/upload/macos15-desktop.img.zst
+          mkdir -p "$WORK/upload"
+          zstd -q -T0 -6 "$WORK/macos15-desktop.img" -o "$WORK/upload/macos15-desktop.img.zst"
           rm -f "$WORK/macos15-desktop.img"
-          cd /tmp/upload
+          cd "$WORK/upload"
           split -b 1800M macos15-desktop.img.zst macos15-desktop.img.zst.part-
           rm -f macos15-desktop.img.zst
           ls -lh
@@ -695,6 +696,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos15-desktop-root
-          path: /tmp/upload/*
+          path: /mnt/macos-desktop/upload/*
           if-no-files-found: warn
           compression-level: 0
