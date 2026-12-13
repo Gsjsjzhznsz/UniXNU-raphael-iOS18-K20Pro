@@ -10,7 +10,7 @@ on:
       size:
         description: Root image size passed to truncate/mkfs.hfsplus
         required: false
-        default: "14.5g"
+        default: "14848M"
       strip_cache:
         description: PAC-strip the SystemOS dyld_shared_cache_arm64e (and subcaches)
         required: false
@@ -275,7 +275,7 @@ jobs:
             /mnt/macosroot/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld
 
           # Copy non-dyld files from SystemOS Cryptex if present (e.g., Cryptex overlays/dylibs).
-          sudo rsync -aHA --numeric-ids --exclude='/System/Library/dyld/**' "$CSRC/" /mnt/macosroot/ || true
+          sudo rsync -aHA --numeric-ids --exclude='/System/Library/dyld/**' --exclude='/System/Library/Caches/com.apple.dyld/**' "$CSRC/" /mnt/macosroot/ || true
 
           sudo umount /mnt/cryptex.apfs || sudo umount -l /mnt/cryptex.apfs
           rm -f "$DMG" BuildManifest.plist
