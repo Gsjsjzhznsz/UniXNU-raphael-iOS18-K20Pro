@@ -48,6 +48,7 @@ iphone14promax)
 		"marketing-name=str:iPhone 14 Pro Max" \
 		"ArtworkDeviceProductDescription=str:iPhone 14 Pro Max" \
 		"ArtworkTraits.ArtworkDeviceSubType=int:2796" \
+		"ArtworkTraits.ArtworkDeviceProductDescription=str:iPhone 14 Pro Max" \
 		"DeviceSupportsDynamicIsland=1"
 	sh "$U" ssh "cat > '$CACHE.tmp' && chmod 644 '$CACHE.tmp' && mv '$CACHE.tmp' '$CACHE' && ls -l '$CACHE'" < "$TMP.out"
 	restart
