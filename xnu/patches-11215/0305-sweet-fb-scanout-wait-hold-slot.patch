@@ -1,0 +1,37 @@
+fb: wait for a free scanout hold slot instead of copying (raphael flicker)
+
+In GPU scanout (sweetfb_scanout=1) a frame that found the hold queue full (4 frames waiting to latch)
+was declined and copied by the CPU. The copy goes to the framebuffer with nearest-neighbour scaling,
+the scanned frames are QSEED3 bilinear from the GPU surface, so the panel alternated between the
+two: on raphael (1290x2796 canvas) 72 of 727 frames in the first seconds, seen as constant flicker.
+Wait up to ~18 ms (one panel frame) for the oldest frame to latch, polling like the 0281 fence
+drain; only a queue still full after that is copied. sweetfb_holdwait=0 restores the old behaviour.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2677,6 +2677,24 @@
+ 	}
+ 	/* Retire completed work and protect the surface before mapping/cache work. */
+ 	zcPoll();
++	/*
++	 * 0305: a full hold queue sent the frame to the CPU copy. On raphael that alternates the panel
++	 * between the scanned GPU surface (QSEED3, bilinear) and the CPU-copied framebuffer (nearest
++	 * neighbour, another buffer): the flicker seen in sweetfb_scanout=1. Wait up to about one
++	 * panel frame for the oldest held frame to latch instead, bounded like the 0281 fence drain;
++	 * only a queue still full after that goes to the copy. Boot-arg sweetfb_holdwait=0: old way.
++	 */
++	{
++		static int holdWait = -1;
++		if (holdWait < 0) {
++			holdWait = 1;
++			PE_parse_boot_argn("sweetfb_holdwait", &holdWait, sizeof(holdWait));
++		}
++		for (unsigned i = 0; holdWait != 0 && fZcCount >= 4 && i < 900; i++) {
++			IODelay(20);
++			zcPoll();
++		}
++	}
+ 	if (fZcCount >= 4) {
+ 		return zcDecline(26, "scanout: hold queue full before submit", id);
+ 	}
