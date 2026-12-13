@@ -229,6 +229,20 @@ def main():
             src_bin = os.path.join(args.dst, src_name)
             dst_bin = os.path.join(macos_dir, dst_name)
             shutil.copy2(src_bin, dst_bin)
+            if src_name == "bgmtl-inject.dylib":
+                # Patch __init_offsets target so dlopen() inside Metal.framework's
+                # global lock does not re-enter MTLCopyAllDevices() via bgmtl_inject_init.
+                with open(dst_bin, "r+b") as f:
+                    buf = bytearray(f.read())
+                    init_off = struct.unpack_from("<I", buf, 0x11840)[0]
+                    if init_off != 0x16C00:
+                        raise ValueError(
+                            f"{dst_name}: expected __init_offsets 0x16c00, got 0x{init_off:x}"
+                        )
+                    struct.pack_into("<I", buf, 0x16C00, 0xD65F03C0)  # ret
+                    f.seek(0)
+                    f.write(buf)
+                    f.truncate()
             os.chmod(dst_bin, 0o755)
             subprocess.run([sys.executable, pacstrip, "--sign", dst_bin], check=True)
         print(f"ok: {bundle_dir}")

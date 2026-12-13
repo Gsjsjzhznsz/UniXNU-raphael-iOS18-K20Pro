@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Strip every arm64e Mach-O under a mounted root for a CPU without pointer authentication.
 
-  strip_tree.py ROOT
+  strip_tree.py [--jobs N] ROOT
 
-Walks ROOT and hands each Mach-O to pacstrip in this one process: the rewrite is 4 bytes for 4 bytes and
+Walks ROOT and hands each Mach-O to pacstrip: the rewrite is 4 bytes for 4 bytes and
 the ad-hoc re-sign keeps the identifier, entitlements and CS options (ldid on Linux, pinned + SHA-256
 checked by jailbreak.host_ldid on first use).
 
@@ -15,10 +15,12 @@ the first macOS root image, and its RETAB was the first undefined instruction dy
 Kexts (MH_KEXT_BUNDLE) are rewritten but not re-signed: the pinned Procursus ldid rejects that file type
 ("Unsupported Mach-O type"), and this kernel does not load kexts from the root anyway.
 
-Prints `stripped=N unsigned=M failed=K residual=P`; residual counts PAC words that pacstrip would still
+Prints `stripped=N unsigned=M failed=K dedup_skipped=D residual=P`; residual counts PAC words that pacstrip would still
 rewrite in a sample of critical files, so a silently skipped dyld/launchd fails the step.
-Used by .github/workflows/macos15-root.yml for the macOS 15.3 recovery root.
+Used by .github/workflows/macos15-root.yml and .github/workflows/macos15-desktop-root.yml.
 """
+import argparse
+import concurrent.futures
 import os
 import struct
 import sys
@@ -52,6 +54,22 @@ def is_kext(path):
     return struct.unpack_from('<I', head, 12)[0] == MH_KEXT_BUNDLE
 
 
+def _process_one(path):
+    """Rewrite PAC words and ad-hoc re-sign a single Mach-O file."""
+    try:
+        # pacstrip.sign() only re-signs: the 4-byte-for-4-byte rewrite is
+        # process_slice, the same call its CLI main() makes before signing.
+        rewrite(path)
+        if is_kext(path):
+            return 'unsigned', path, None
+        pacstrip.sign(path)
+        return 'stripped', path, None
+    except SystemExit as e:          # identity change / lost CS flags: pacstrip refuses
+        return 'fail', path, f'FAIL {path} {e}'
+    except Exception as e:           # ldid missing, unreadable slice, ...
+        return 'fail', path, f'ERR  {path} {e}'
+
+
 def residual(path):
     """How many words in PATH pacstrip would still rewrite."""
     buf = open(path, 'rb').read()
@@ -68,11 +86,16 @@ def residual(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    root = sys.argv[1]
+    ap = argparse.ArgumentParser(description='PAC-strip and ad-hoc re-sign Mach-O binaries under ROOT.')
+    ap.add_argument('root', help='mounted root directory')
+    ap.add_argument('--jobs', type=int, default=1, help='parallel worker processes (default: 1)')
+    args = ap.parse_args()
+    root = args.root
+    jobs = max(1, args.jobs)
+
     seen = set()
-    n = unsigned = fail = dedup = 0
+    targets = []
+    dedup = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in dirnames if d != 'Volumes']
         for name in filenames:
@@ -92,21 +115,34 @@ def main():
                         continue
             except OSError:
                 continue
-            try:
-                # pacstrip.sign() only re-signs: the 4-byte-for-4-byte rewrite is
-                # process_slice, the same call its CLI main() makes before signing.
-                rewrite(path)
-                if is_kext(path):
+            targets.append(path)
+
+    if targets:
+        # Resolve/download pinned ldid once before spawning workers so parallel jobs never race.
+        pacstrip.rplat.prepare_signer()
+
+    n = unsigned = fail = 0
+    if jobs > 1 and len(targets) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+            for status, _, msg in pool.map(_process_one, targets, chunksize=16):
+                if status == 'stripped':
+                    n += 1
+                elif status == 'unsigned':
                     unsigned += 1
                 else:
-                    pacstrip.sign(path)
-                    n += 1
-            except SystemExit as e:          # identity change / lost CS flags: pacstrip refuses
+                    fail += 1
+                    print(msg)
+    else:
+        for path in targets:
+            status, _, msg = _process_one(path)
+            if status == 'stripped':
+                n += 1
+            elif status == 'unsigned':
+                unsigned += 1
+            else:
                 fail += 1
-                print('FAIL', path, e)
-            except Exception as e:           # ldid missing, unreadable slice, ...
-                fail += 1
-                print('ERR ', path, e)
+                print(msg)
+
     res = 0
     for rel in CRITICAL:
         p = os.path.join(root, rel)

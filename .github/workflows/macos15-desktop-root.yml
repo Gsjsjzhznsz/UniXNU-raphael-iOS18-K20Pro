@@ -1,0 +1,591 @@
+name: macOS 15.3 desktop root (HFS)
+
+# Builds a trimmed 14.5 GiB case-sensitive HFSX root image from the macOS 15.3 (24D60) full OS
+# volume (044-60011-069.dmg.aea) + SystemOS cryptex dyld cache (044-59996-071.dmg.aea).
+# Sized to fit /dev/block/sda34 (16.0 GiB macos partition on raphael) while preserving WOA partitions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: Root image size passed to truncate/mkfs.hfsplus
+        required: false
+        default: "14.5g"
+      strip_cache:
+        description: PAC-strip the SystemOS dyld_shared_cache_arm64e (and subcaches)
+        required: false
+        default: "true"
+      jobs:
+        description: Parallel jobs (empty = nproc)
+        required: false
+        default: ""
+      ssh_pubkey:
+        description: Optional extra SSH public key appended to /var/root/.ssh/authorized_keys
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos15-desktop-root-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IPSW_URL: https://updates.cdn-apple.com/2025WinterFCS/fullrestores/072-08269/7CAAB9F7-E970-428D-8764-4CD7BCD105CD/UniversalMac_15.3_24D60_Restore.ipsw
+  OS_DMG: 044-60011-069.dmg.aea
+  CRYPTEX_DMG: 044-59996-071.dmg.aea
+
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reclaim runner disk and pick build workspace
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/macos-desktop && sudo chown "$USER" /mnt/macos-desktop
+          echo "WORK=/mnt/macos-desktop" >> "$GITHUB_ENV"
+          df -h / /mnt
+
+      - name: Host packages
+        run: |
+          set -euo pipefail
+          PKGS="python3 curl hfsprogs util-linux zstd rsync openssh-client cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 pkg-config p7zip-full"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends $PKGS
+          sudo modprobe fuse || true
+          sudo modprobe hfsplus && grep hfsplus /proc/filesystems
+
+      - name: Build apfs-fuse (read APFS OS & Cryptex DMGs)
+        run: |
+          set -euo pipefail
+          git clone -q --recursive https://github.com/sgan81/apfs-fuse /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/tmp/apfs-cmake.log
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/tmp/apfs-make.log 2>&1 || { tail -40 /tmp/apfs-make.log; exit 1; }
+          sudo install /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/
+          rm -rf /tmp/apfs-fuse
+          command -v apfs-fuse
+
+      - name: Install the ipsw CLI (AEA decryption)
+        run: |
+          set -euo pipefail
+          URL=https://github.com/blacktop/ipsw/releases/download/v3.1.756/ipsw_3.1.756_linux_x86_64.deb
+          curl -sL --retry 3 --max-time 300 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+          rm -f /tmp/ipsw.deb
+          ipsw version | head -2
+
+      - name: Stage A — Fetch, decrypt, mount, and copy OS volume (trimmed)
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" '=BuildManifest.plist' . >/dev/null
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" "=$OS_DMG" .
+          ls -lh "$OS_DMG"
+          ipsw fw aea "$OS_DMG" -o .
+          rm -f "$OS_DMG"
+          DMG=$(ls ./*.dmg | head -1)
+          echo "decrypted OS dmg: $DMG ($(ls -lh "$DMG" | awk '{print $5}'))"
+
+          sudo mkdir -p /mnt/os.apfs /mnt/macosroot
+          SRC=""
+          for vol in 0 1 2 3; do
+            sudo umount -l /mnt/os.apfs 2>/dev/null || true
+            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/os.apfs 2>/dev/null; then
+              for cand in /mnt/os.apfs/root /mnt/os.apfs; do
+                if [ -e "$cand/sbin/launchd" ] && [ -d "$cand/System/Library/CoreServices" ]; then
+                  SRC="$cand"
+                  echo "mounted OS volume=$vol at $SRC"
+                  break 2
+                fi
+              done
+              echo "vol=$vol contents:"; ls -la /mnt/os.apfs /mnt/os.apfs/root 2>/dev/null || true
+            fi
+          done
+          [ -n "$SRC" ] || { echo "ERROR: could not locate sbin/launchd inside $DMG"; exit 1; }
+
+          IMG="$WORK/macos15-desktop.img"
+          truncate -s "${{ inputs.size }}" "$IMG"
+          mkfs.hfsplus -v MACOS15 -s "$IMG"
+          RDEV=$(sudo losetup --find --show "$IMG")
+          echo "RDEV=$RDEV" >> "$GITHUB_ENV"
+          sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
+
+          cat > /tmp/os-excludes.txt <<'EXCL'
+          /System/Library/Speech/Voices/**
+          /System/Library/AssetsV2/**
+          /System/Library/PreinstalledAssetsV2/**
+          /System/Library/LinguisticData/**
+          /System/Library/Video/**
+          /System/Library/Screen Savers/**
+          /System/Library/Caches/**
+          /System/Library/DriverKit/**
+          /System/Library/KernelCollections/**
+          /System/Library/Kernels/**
+          /System/Library/PrelinkedKernels/**
+          /System/Library/Desktop Pictures/*.mov
+          /System/Library/dyld/dyld_shared_cache_*
+          /System/Library/Caches/com.apple.dyld/**
+          /System/Library/Cryptexes/**
+          /System/DriverKit/**
+          /Library/Application Support/Apple/AssetCache/**
+          *.dSYM/
+          /System/Applications/Music.app/**
+          /System/Applications/TV.app/**
+          /System/Applications/Books.app/**
+          /System/Applications/Podcasts.app/**
+          /System/Applications/News.app/**
+          /System/Applications/Stocks.app/**
+          /System/Applications/Home.app/**
+          /System/Applications/Maps.app/**
+          /System/Applications/Weather.app/**
+          /System/Applications/Freeform.app/**
+          /System/Applications/Photos.app/**
+          /System/Applications/Photo Booth.app/**
+          /System/Applications/Mail.app/**
+          /System/Applications/FaceTime.app/**
+          /System/Applications/Messages.app/**
+          /System/Applications/VoiceMemos.app/**
+          /System/Applications/Tips.app/**
+          /System/Applications/Chess.app/**
+          /System/Applications/FindMy.app/**
+          /System/Applications/Shortcuts.app/**
+          /System/Applications/Passwords.app/**
+          /System/Applications/Journal.app/**
+          /System/Applications/iPhone Mirroring.app/**
+          /System/Applications/Calendar.app/**
+          /System/Applications/Contacts.app/**
+          /System/Applications/Reminders.app/**
+          /System/Applications/Notes.app/**
+          /System/Applications/Clock.app/**
+          /System/Applications/Siri.app/**
+          /System/Applications/Stickies.app/**
+          /System/Applications/Automator.app/**
+          /System/Applications/Image Capture.app/**
+          /System/Applications/Mission Control.app/**
+          /System/Applications/Launchpad.app/**
+          /System/Applications/Preview.app/**
+          /System/Applications/QuickTime Player.app/**
+          /System/Applications/Time Machine.app/**
+          /System/Applications/Dictionary.app/**
+          /System/Applications/Font Book.app/**
+          /System/Applications/Migration Assistant.app/**
+          /System/Applications/App Store.app/**
+          EXCL
+
+          # Dynamically prune non-English / non-Simplified-Chinese localizations (~1-2 GiB savings).
+          sudo python3 - "$SRC" <<'PY' >> /tmp/os-excludes.txt
+          import os, sys
+          keep = {'en.lproj', 'en_US.lproj', 'Base.lproj', 'zh_CN.lproj', 'zh-Hans.lproj', 'English.lproj'}
+          src_root = sys.argv[1]
+          for sub in ('System/Library', 'System/Applications'):
+              base = os.path.join(src_root, sub)
+              if not os.path.isdir(base):
+                  continue
+              for dp, dns, _ in os.walk(base):
+                  for d in list(dns):
+                      if d.endswith('.lproj'):
+                          if d not in keep:
+                              rel = os.path.relpath(os.path.join(dp, d), src_root)
+                              print('/' + rel + '/**')
+                          dns.remove(d)
+          PY
+
+          # Do not pass -X: apfs-fuse exposes APFS decmpfs/provenance xattrs unnecessary on HFS+.
+          sudo rsync -aHA --numeric-ids --exclude-from=/tmp/os-excludes.txt "$SRC/" /mnt/macosroot/
+          sudo umount /mnt/os.apfs || sudo umount -l /mnt/os.apfs
+          rm -f "$DMG" /tmp/os-excludes.txt
+
+          echo "== OS copy complete =="
+          df -h /mnt/macosroot
+          sudo du -sh /mnt/macosroot/System/Library/* 2>/dev/null | sort -hr | head -25 || true
+          test -x /mnt/macosroot/sbin/launchd
+          test -d /mnt/macosroot/System/Library/CoreServices/Finder.app
+          test -d /mnt/macosroot/System/Library/CoreServices/Dock.app
+          test -d /mnt/macosroot/System/Library/CoreServices/loginwindow.app
+
+      - name: Stage B — Fetch SystemOS Cryptex and install dyld_shared_cache_arm64e
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" "=$CRYPTEX_DMG" .
+          ls -lh "$CRYPTEX_DMG"
+          ipsw fw aea "$CRYPTEX_DMG" -o .
+          rm -f "$CRYPTEX_DMG"
+          DMG=$(ls ./*.dmg | head -1)
+          echo "decrypted Cryptex dmg: $DMG ($(ls -lh "$DMG" | awk '{print $5}'))"
+
+          sudo mkdir -p /mnt/cryptex.apfs
+          CSRC=""
+          for vol in 0 1 2; do
+            sudo umount -l /mnt/cryptex.apfs 2>/dev/null || true
+            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/cryptex.apfs 2>/dev/null; then
+              for cand in /mnt/cryptex.apfs/root /mnt/cryptex.apfs; do
+                if ls "$cand/System/Library/dyld/dyld_shared_cache_arm64e"* >/dev/null 2>&1; then
+                  CSRC="$cand"
+                  echo "mounted Cryptex volume=$vol at $CSRC"
+                  break 2
+                fi
+              done
+              echo "cryptex vol=$vol:"; ls -la /mnt/cryptex.apfs /mnt/cryptex.apfs/root 2>/dev/null || true
+            fi
+          done
+          [ -n "$CSRC" ] || { echo "ERROR: no dyld_shared_cache_arm64e in Cryptex"; exit 1; }
+
+          echo "== Cryptex top-level & dyld contents =="
+          sudo ls -la "$CSRC" "$CSRC/System/Library/dyld"
+          sudo ls -lh "$CSRC/System/Library/dyld/"
+
+          # Replace /System/Library/dyld if OS volume left a symlink into Preboot/Cryptexes.
+          if [ -L /mnt/macosroot/System/Library/dyld ]; then
+            sudo rm -f /mnt/macosroot/System/Library/dyld
+          fi
+          sudo mkdir -p /mnt/macosroot/System/Library/dyld
+
+          # Copy all arm64e cache slices (.01, .02, ..., .atlas, .map), skipping huge .symbols or x86_64 caches.
+          sudo rsync -aHA --numeric-ids \
+            --exclude='*.symbols' \
+            --include='dyld_shared_cache_arm64e*' \
+            --exclude='*' \
+            "$CSRC/System/Library/dyld/" /mnt/macosroot/System/Library/dyld/
+
+          # Ensure /System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld also points cleanly to /System/Library/dyld.
+          sudo mkdir -p /mnt/macosroot/System/Volumes/Preboot/Cryptexes/OS/System/Library
+          sudo rm -rf /mnt/macosroot/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld
+          sudo ln -sfn ../../../../../../Library/dyld \
+            /mnt/macosroot/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld
+
+          # Copy non-dyld files from SystemOS Cryptex if present (e.g., Cryptex overlays/dylibs).
+          sudo rsync -aHA --numeric-ids --exclude='/System/Library/dyld/**' "$CSRC/" /mnt/macosroot/ || true
+
+          sudo umount /mnt/cryptex.apfs || sudo umount -l /mnt/cryptex.apfs
+          rm -f "$DMG" BuildManifest.plist
+
+          df -h /mnt/macosroot
+          ls -lh /mnt/macosroot/System/Library/dyld/
+          test -f /mnt/macosroot/System/Library/dyld/dyld_shared_cache_arm64e
+
+      - name: Stage C — Data layout, auto-login user macos, SSH, Chlorophyll.bundle, daemon safety
+        env:
+          SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+        run: |
+          set -euo pipefail
+          M=/mnt/macosroot
+
+          # Ensure top-level mutable trees are real directories (never symlinks into System/Volumes/Data).
+          for top in private Library Users Applications; do
+            if [ -L "$M/$top" ]; then
+              sudo rm -f "$M/$top"
+            fi
+            sudo mkdir -p "$M/$top"
+          done
+          sudo ln -sfn private/etc "$M/etc"
+          sudo ln -sfn private/var "$M/var"
+          sudo ln -sfn private/tmp "$M/tmp"
+
+          if [ -d "$M/System/Library/Templates/Data" ]; then
+            sudo rsync -aHA --numeric-ids --ignore-existing \
+              "$M/System/Library/Templates/Data/" "$M/"
+          fi
+
+          # Expose /System/Volumes/Data/{private,Library,Users,Applications} back to root paths cleanly.
+          sudo mkdir -p "$M/System/Volumes/Data"
+          for sub in private Library Users Applications; do
+            if [ -d "$M/System/Volumes/Data/$sub" ] && [ ! -L "$M/System/Volumes/Data/$sub" ]; then
+              sudo rsync -aHA --numeric-ids --ignore-existing "$M/System/Volumes/Data/$sub/" "$M/$sub/"
+              sudo rm -rf "$M/System/Volumes/Data/$sub"
+            fi
+            sudo ln -sfn "../../../$sub" "$M/System/Volumes/Data/$sub"
+          done
+
+          # Runtime directories & Setup Assistant bypass
+          sudo mkdir -p "$M/private/var/run" "$M/private/var/tmp" "$M/private/var/log" \
+            "$M/private/var/db/mds" "$M/private/var/db/diagnostics/timesync" \
+            "$M/private/var/db/uuidtext" "$M/private/var/keybags" "$M/private/var/empty" \
+            "$M/private/var/root/Library/Preferences" "$M/private/var/root/.ssh" \
+            "$M/private/etc/ssh/sshd_config.d" "$M/Library/Preferences" \
+            "$M/Library/LaunchDaemons" "$M/usr/local/share/firmware"
+          sudo chmod 1777 "$M/private/tmp" "$M/private/var/tmp" "$M/private/var/db/mds"
+          sudo chmod 751 "$M/private/var/db/diagnostics"
+          sudo chmod 700 "$M/private/var/keybags" "$M/private/var/root/.ssh"
+          sudo chmod 755 "$M/private/var/empty" "$M/usr/local/share/firmware"
+          sudo touch "$M/private/var/db/.AppleSetupDone"
+          sudo chmod 644 "$M/private/var/db/.AppleSetupDone"
+          for d in "$M/private/var/db/diagnostics" "$M/private/var/db/diagnostics/timesync" "$M/private/var/db/uuidtext"; do
+            sudo touch "$d/.migrated"
+            sudo chmod 644 "$d/.migrated"
+          done
+
+          sudo tee "$M/private/var/keybags/systembag.kb" >/dev/null <<'KB'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>
+          KB
+          sudo chmod 600 "$M/private/var/keybags/systembag.kb"
+
+          # Verify zero symlink loops on key paths (e.g. os_eligibility)
+          sudo python3 - "$M" <<'PY'
+          import os, sys
+          M = sys.argv[1]
+          for dp, dns, fns in os.walk(M, followlinks=False):
+              for fn in dns + fns:
+                  p = os.path.join(dp, fn)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if 'Data/System/Volumes/Data' in t:
+                          raise SystemExit(f'nested Data symlink: {p} -> {t}')
+                      if 'os_eligibility' in fn and t.lstrip('/') == os.path.relpath(p, M):
+                          os.unlink(p)
+                          os.makedirs(p, exist_ok=True)
+          # Check key resolved paths for ELOOP
+          for rel in ('etc', 'var', 'tmp', 'private/var/db/dslocal', 'System/Volumes/Data/private/var/db'):
+              p = os.path.join(M, rel)
+              if os.path.lexists(p):
+                  os.path.realpath(p)
+          print('symlink loop check OK')
+          PY
+
+          # Create auto-login admin user 'macos' (uid=501, gid=20, password='macos')
+          sudo mkdir -p "$M/Users/macos/Desktop" "$M/Users/macos/Documents" "$M/Users/macos/Downloads" \
+            "$M/Users/macos/Library/Preferences" "$M/Users/macos/Library/Application Support" \
+            "$M/Users/macos/Library/Caches"
+          sudo python3 - "$M" <<'PY'
+          import hashlib, os, plistlib, sys, uuid
+
+          M = sys.argv[1]
+          users_dir = os.path.join(M, 'private/var/db/dslocal/nodes/Default/users')
+          groups_dir = os.path.join(M, 'private/var/db/dslocal/nodes/Default/groups')
+          os.makedirs(users_dir, exist_ok=True)
+          os.makedirs(groups_dir, exist_ok=True)
+
+          user_guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, 'macos.unixnu.raphael')).upper()
+          salt = hashlib.sha256(b'unixnu-macos-salt').digest()
+          iters = 35000
+          entropy = hashlib.pbkdf2_hmac('sha512', b'macos', salt, iters, 128)
+          shadow_inner = plistlib.dumps({
+              'SALTED-SHA512-PBKDF2': {
+                  'entropy': entropy,
+                  'iterations': iters,
+                  'salt': salt,
+              }
+          }, fmt=plistlib.FMT_BINARY)
+
+          user_plist = {
+              'name': ['macos'],
+              'uid': ['501'],
+              'gid': ['20'],
+              'home': ['/Users/macos'],
+              'shell': ['/bin/zsh'],
+              'realname': ['macOS'],
+              'generateduid': [user_guid],
+              'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
+              'ShadowHashData': [shadow_inner],
+          }
+          up = os.path.join(users_dir, 'macos.plist')
+          with open(up, 'wb') as f:
+              plistlib.dump(user_plist, f, fmt=plistlib.FMT_BINARY)
+          os.chmod(up, 0o600)
+
+          for grp, extra in (('admin.plist', ('macos', user_guid)), ('staff.plist', ('macos', None))):
+              gp = os.path.join(groups_dir, grp)
+              if os.path.isfile(gp):
+                  with open(gp, 'rb') as f:
+                      gd = plistlib.load(f)
+              else:
+                  gd = {'name': [grp.split('.')[0]], 'gid': ['80' if grp.startswith('admin') else '20']}
+              gd.setdefault('users', [])
+              if extra[0] not in gd['users']:
+                  gd['users'].append(extra[0])
+              if extra[1]:
+                  gd.setdefault('groupmembers', [])
+                  if extra[1] not in gd['groupmembers']:
+                      gd['groupmembers'].append(extra[1])
+              with open(gp, 'wb') as f:
+                  plistlib.dump(gd, f, fmt=plistlib.FMT_BINARY)
+              os.chmod(gp, 0o644)
+
+          lw = os.path.join(M, 'Library/Preferences/com.apple.loginwindow.plist')
+          with open(lw, 'wb') as f:
+              plistlib.dump({
+                  'autoLoginUser': 'macos',
+                  'DisableConsoleAccess': False,
+                  'SHOWFULLNAME': False,
+              }, f, fmt=plistlib.FMT_BINARY)
+          os.chmod(lw, 0o644)
+
+          key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
+          pw = b'macos\x00' + b'\x00' * 6
+          enc = bytes(b ^ key[i % len(key)] for i, b in enumerate(pw))
+          kcp = os.path.join(M, 'private/etc/kcpassword')
+          with open(kcp, 'wb') as f:
+              f.write(enc)
+          os.chmod(kcp, 0o600)
+          PY
+
+          grep -q '^macos:' "$M/private/etc/passwd" || \
+            printf 'macos:*:501:20:macOS:/Users/macos:/bin/zsh\n' | sudo tee -a "$M/private/etc/passwd" >/dev/null
+          grep -q '^macos:' "$M/private/etc/master.passwd" || \
+            printf 'macos:*:501:20::0:0:macOS:/Users/macos:/bin/zsh\n' | sudo tee -a "$M/private/etc/master.passwd" >/dev/null
+
+          # Host keys + authorized_keys + sshd config
+          for ktype in ed25519 rsa ecdsa; do
+            sudo rm -f "$M/private/etc/ssh/ssh_host_${ktype}_key" "$M/private/etc/ssh/ssh_host_${ktype}_key.pub"
+            sudo ssh-keygen -q -t "$ktype" -N "" -f "$M/private/etc/ssh/ssh_host_${ktype}_key"
+            sudo chmod 600 "$M/private/etc/ssh/ssh_host_${ktype}_key"
+            sudo chmod 644 "$M/private/etc/ssh/ssh_host_${ktype}_key.pub"
+          done
+          sudo tee "$M/private/etc/ssh/sshd_config.d/00-unixnu.conf" >/dev/null <<'SSHDCONF'
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          HostKey /etc/ssh/ssh_host_rsa_key
+          HostKey /etc/ssh/ssh_host_ecdsa_key
+          PermitRootLogin prohibit-password
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          StrictModes no
+          UseDNS no
+          SSHDCONF
+          sudo chmod 644 "$M/private/etc/ssh/sshd_config.d/00-unixnu.conf"
+          sudo install -m 600 "$GITHUB_WORKSPACE/tools/raphael/chlorophyll/prebuilt/id_ed25519.pub" \
+            "$M/private/var/root/.ssh/authorized_keys"
+          if [ -n "${SSH_PUBKEY:-}" ]; then
+            printf '%s\n' "$SSH_PUBKEY" | sudo tee -a "$M/private/var/root/.ssh/authorized_keys" >/dev/null
+          fi
+          for sbdir in "$M/usr/share/sandbox" "$M/System/Library/Sandbox/Profiles"; do
+            sudo mkdir -p "$sbdir"
+            printf '(version 1)\n(allow default)\n' | sudo tee "$sbdir/com.openssh.sshd.sb" >/dev/null
+            sudo chmod 644 "$sbdir/com.openssh.sshd.sb"
+          done
+
+          # Install bringup + sshd LaunchDaemons
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" >/dev/null <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.macosbringup</string>
+            <key>ProgramArguments</key><array>
+              <string>/bin/sh</string><string>-c</string>
+              <string>echo UNI-MACOS-DESKTOP-BRINGUP-OK; /usr/bin/uname -a; /usr/bin/sw_vers</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          PLIST
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist" >/dev/null <<'SSHDPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.sshd</string>
+            <key>ProgramArguments</key><array>
+              <string>/usr/sbin/sshd</string><string>-D</string><string>-e</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          SSHDPLIST
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+
+          # Install Chlorophyll.bundle Metal plugin for IOAccelerator (chlorophyll=2)
+          mkdir -p /tmp/bgmtl
+          sudo -E env HOME="$HOME" python3 "$GITHUB_WORKSPACE/tools/macos/replatform-chlorophyll.py" \
+            --dst /tmp/bgmtl \
+            --bundle "$M/System/Library/Extensions/Chlorophyll.bundle"
+          rm -rf /tmp/bgmtl
+
+          # Console logging on WindowServer, remove _PanicOnCrash from all LaunchDaemons, disable cryptexd
+          sudo python3 - "$M" <<'PY'
+          import glob, os, plistlib, sys
+          M = sys.argv[1]
+          stripped = []
+          for p in sorted(glob.glob(os.path.join(M, 'System/Library/LaunchDaemons/*.plist'))):
+              try:
+                  with open(p, 'rb') as f:
+                      d = plistlib.load(f)
+              except Exception:
+                  continue
+              changed = False
+              if '_PanicOnCrash' in d:
+                  d.pop('_PanicOnCrash', None)
+                  stripped.append(os.path.basename(p))
+                  changed = True
+              bn = os.path.basename(p)
+              if bn == 'com.apple.logd.plist' and '_LimitLoadToVariant' in d:
+                  d.pop('_LimitLoadToVariant', None)
+                  changed = True
+              if bn == 'com.apple.WindowServer.plist':
+                  d['StandardOutPath'] = '/dev/console'
+                  d['StandardErrorPath'] = '/dev/console'
+                  changed = True
+              if bn == 'com.apple.cryptexd.plist':
+                  d['Disabled'] = True
+                  changed = True
+              if changed:
+                  with open(p, 'wb') as f:
+                      plistlib.dump(d, f)
+                  os.chmod(p, 0o644)
+          print('stripped _PanicOnCrash from:', len(stripped), stripped[:20])
+          PY
+
+          test -f "$M/private/var/db/dslocal/nodes/Default/users/macos.plist"
+          test -f "$M/private/var/db/.AppleSetupDone"
+
+      - name: Stage D — PAC-strip arm64e userland & dyld_shared_cache_arm64e
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          JOBS="${{ inputs.jobs }}"
+          [ -n "$JOBS" ] || JOBS="$(nproc)"
+          sudo -E env HOME="$HOME" python3 tools/macos/strip_tree.py --jobs "$JOBS" /mnt/macosroot 2>&1 | tail -30
+          sudo -E env HOME="$HOME" python3 tools/renegade/pacstrip.py --scan /mnt/macosroot/usr/lib/dyld | tail -3
+          sudo -E env HOME="$HOME" python3 tools/renegade/pacstrip.py --scan /mnt/macosroot/System/Library/Extensions/Chlorophyll.bundle/Contents/MacOS/Chlorophyll
+
+          if [ "${{ inputs.strip_cache }}" = "true" ]; then
+            sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/pacstrip_cache.py \
+              /mnt/macosroot/System/Library/dyld --jobs "$JOBS" 2>&1 | tail -30
+            sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/fips_rehmac.py \
+              /mnt/macosroot/System/Library/dyld --patch 2>&1 | tail -10
+          fi
+
+      - name: Stage E — Fix ownership, unmount, fsck, compress & split
+        run: |
+          set -euo pipefail
+          M=/mnt/macosroot
+          sudo chown -R 0:0 "$M/System" "$M/usr" "$M/bin" "$M/sbin" "$M/Library" "$M/private" "$M/Applications" || true
+          sudo chown -R 501:20 "$M/Users/macos"
+          sudo chown -R 272:272 "$M/private/var/db/diagnostics" "$M/private/var/db/uuidtext" || true
+          df -h "$M"
+          sync
+          sudo umount "$M"
+          sudo losetup -d "$RDEV" || true
+          fsck.hfsplus -f -n "$WORK/macos15-desktop.img" 2>&1 | tail -10
+          ls -lh "$WORK/macos15-desktop.img"
+          sha256sum "$WORK/macos15-desktop.img"
+
+          mkdir -p /tmp/upload
+          zstd -q -T0 -6 "$WORK/macos15-desktop.img" -o /tmp/upload/macos15-desktop.img.zst
+          rm -f "$WORK/macos15-desktop.img"
+          cd /tmp/upload
+          split -b 1800M macos15-desktop.img.zst macos15-desktop.img.zst.part-
+          rm -f macos15-desktop.img.zst
+          ls -lh
+          sha256sum ./*
+
+      - name: Upload desktop root artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos15-desktop-root
+          path: /tmp/upload/*
+          if-no-files-found: warn
+          compression-level: 0
