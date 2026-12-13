@@ -23,9 +23,14 @@ on:
         description: Optional extra SSH public key appended to /var/root/.ssh/authorized_keys
         required: false
         default: ""
+      patch_run_id:
+        description: Optional prior workflow run ID to fast-patch its macos15-desktop-root artifact (skips IPSW download/PAC strip)
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: macos15-desktop-root-${{ github.ref }}
@@ -38,6 +43,7 @@ env:
 
 jobs:
   root:
+    if: ${{ inputs.patch_run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -587,43 +593,87 @@ jobs:
             --bundle "$M/System/Library/Extensions/Chlorophyll.bundle"
           rm -rf /tmp/bgmtl
 
-          # Console logging on WindowServer, remove _PanicOnCrash from all LaunchDaemons, disable cryptexd
+          # Pre-create runtime/log dirs needed before /var/tmp cleanup & rename non-RequireRun boot tasks that abort without Preboot/SEP/Exclaves
+          for d in \
+            "$M/private/var/log/com.apple.xpc.launchd" \
+            "$M/private/var/folders" \
+            "$M/private/var/db/FeatureFlags" \
+            "$M/private/var/db/loginwindow"; do
+            sudo mkdir -p "$d"
+            sudo chown 0:0 "$d"
+            sudo chmod 755 "$d"
+          done
+          if sudo test -e "$M/private/var/db/timezone/zoneinfo/UTC"; then
+            sudo ln -sfn /var/db/timezone/zoneinfo/UTC "$M/private/etc/localtime"
+          fi
+          for rel in \
+            usr/libexec/init_featureflags \
+            usr/libexec/endpointsecurityd \
+            usr/libexec/init_exclavekit \
+            usr/libexec/tzinit \
+            Library/Apple/usr/libexec/finish_demo_restore; do
+            if sudo test -e "$M/$rel"; then
+              if ! sudo test -e "$M/$rel.orig"; then
+                sudo mv "$M/$rel" "$M/$rel.orig"
+              else
+                sudo rm -f "$M/$rel"
+              fi
+              echo "disabled optional boot task: /$rel -> /$rel.orig"
+            fi
+          done
+
+          # Console logging on WindowServer/loginwindow, strip _PanicOnCrash / PanicOn* across LaunchDaemons/LaunchAgents, disable endpointsecurityd & cryptexd
           sudo python3 - "$M" <<'PY'
           import glob, os, plistlib, sys
           M = sys.argv[1]
           stripped = []
-          for p in sorted(glob.glob(os.path.join(M, 'System/Library/LaunchDaemons/*.plist'))):
-              try:
-                  with open(p, 'rb') as f:
-                      d = plistlib.load(f)
-              except Exception:
-                  continue
-              changed = False
-              if '_PanicOnCrash' in d:
-                  d.pop('_PanicOnCrash', None)
-                  stripped.append(os.path.basename(p))
-                  changed = True
-              bn = os.path.basename(p)
-              if bn == 'com.apple.logd.plist' and '_LimitLoadToVariant' in d:
-                  d.pop('_LimitLoadToVariant', None)
-                  changed = True
-              if bn == 'com.apple.WindowServer.plist':
-                  d['StandardOutPath'] = '/dev/console'
-                  d['StandardErrorPath'] = '/dev/console'
-                  env = dict(d.get('EnvironmentVariables') or {})
-                  env['CA_DISABLE_FRAMEBUFFER_COMPRESSION'] = '1'
-                  env['CA_DISABLE_DIRTY_REGIONS'] = '1'
-                  env['BGMTL_SYNC'] = '1'
-                  env.pop('BGMTL_TRACE', None)
-                  d['EnvironmentVariables'] = env
-                  changed = True
-              if bn == 'com.apple.cryptexd.plist':
-                  d['Disabled'] = True
-                  changed = True
-              if changed:
-                  with open(p, 'wb') as f:
-                      plistlib.dump(d, f)
-                  os.chmod(p, 0o644)
+          patterns = (
+              'System/Library/LaunchDaemons/*.plist',
+              'System/Library/LaunchAgents/*.plist',
+              'Library/Apple/System/Library/LaunchDaemons/*.plist',
+              'Library/LaunchDaemons/*.plist',
+          )
+          for pat in patterns:
+              for p in sorted(glob.glob(os.path.join(M, pat))):
+                  try:
+                      with open(p, 'rb') as f:
+                          d = plistlib.load(f)
+                  except Exception:
+                      continue
+                  if not isinstance(d, dict):
+                      continue
+                  changed = False
+                  for k in ('_PanicOnCrash', 'PanicOnNonZeroExit', 'PanicOnConsecutiveCrash'):
+                      if k in d:
+                          d.pop(k, None)
+                          if k == '_PanicOnCrash':
+                              stripped.append(os.path.basename(p))
+                          changed = True
+                  bn = os.path.basename(p)
+                  if bn == 'com.apple.logd.plist' and '_LimitLoadToVariant' in d:
+                      d.pop('_LimitLoadToVariant', None)
+                      changed = True
+                  if bn == 'com.apple.WindowServer.plist':
+                      d['StandardOutPath'] = '/dev/console'
+                      d['StandardErrorPath'] = '/dev/console'
+                      env = dict(d.get('EnvironmentVariables') or {})
+                      env['CA_DISABLE_FRAMEBUFFER_COMPRESSION'] = '1'
+                      env['CA_DISABLE_DIRTY_REGIONS'] = '1'
+                      env['BGMTL_SYNC'] = '1'
+                      env.pop('BGMTL_TRACE', None)
+                      d['EnvironmentVariables'] = env
+                      changed = True
+                  if bn == 'com.apple.loginwindow.plist':
+                      d['StandardOutPath'] = '/dev/console'
+                      d['StandardErrorPath'] = '/dev/console'
+                      changed = True
+                  if bn in ('com.apple.cryptexd.plist', 'com.apple.endpointsecurity.endpointsecurityd.plist'):
+                      d['Disabled'] = True
+                      changed = True
+                  if changed:
+                      with open(p, 'wb') as f:
+                          plistlib.dump(d, f)
+                      os.chmod(p, 0o644)
           print('stripped _PanicOnCrash from:', len(stripped), stripped[:20])
 
           # Disable compressed IOSurface framebuffer ('b3a8') globally so SkyLight uses uncompressed BGRA.
@@ -692,6 +742,205 @@ jobs:
           sha256sum ./*
 
       - name: Upload desktop root artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos15-desktop-root
+          path: /mnt/macos-desktop/upload/*
+          if-no-files-found: warn
+          compression-level: 0
+
+  patch:
+    if: ${{ inputs.patch_run_id != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Reclaim runner disk and pick workspace
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/macos-desktop /mnt/macos-desktop/in /mnt/macos-desktop/upload
+          sudo chown -R "$USER" /mnt/macos-desktop
+          echo "WORK=/mnt/macos-desktop" >> "$GITHUB_ENV"
+          df -h / /mnt
+
+      - name: Host packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends hfsprogs util-linux zstd python3
+          sudo modprobe hfsplus
+          grep hfsplus /proc/filesystems
+
+      - name: Download base artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos15-desktop-root
+          run-id: ${{ inputs.patch_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: /mnt/macos-desktop/in
+
+      - name: Decompress, mount, inspect & patch MACOS15
+        run: |
+          set -euo pipefail
+          ls -lh "$WORK/in"
+          cat "$WORK"/in/macos15-desktop.img.zst.part-* | zstd -d -o "$WORK/macos15-desktop.img"
+          rm -rf "$WORK/in"
+          df -h /mnt
+
+          fsck.hfsplus -f -n "$WORK/macos15-desktop.img" 2>&1 | tail -10
+
+          RDEV=$(sudo losetup --find --show "$WORK/macos15-desktop.img")
+          sudo mkdir -p /mnt/macosroot
+          sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
+          M=/mnt/macosroot
+
+          echo "== Pre-patch boot-task inspection =="
+          sudo ls -la \
+            "$M/usr/libexec/init_featureflags" \
+            "$M/usr/libexec/endpointsecurityd" \
+            "$M/usr/libexec/init_exclavekit" \
+            "$M/usr/libexec/tzinit" \
+            "$M/usr/libexec/dirhelper" 2>&1 || true
+
+          sudo python3 - "$M/usr/libexec/init_featureflags" <<'PY'
+          import os, re, sys
+          p = sys.argv[1]
+          if not os.path.exists(p):
+              print('init_featureflags missing')
+              sys.exit(0)
+          data = open(p, 'rb').read()
+          print(f'init_featureflags bytes={len(data)}')
+          pat = re.compile(r'abort|assert|fail|err|FeatureFlags|Preboot|var|boot|plist|sysctl|os_', re.I)
+          hits = []
+          for m in re.finditer(rb'[\x20-\x7e]{6,}', data):
+              s = m.group(0).decode('ascii', 'ignore')
+              if pat.search(s) and s not in hits:
+                  hits.append(s)
+                  if len(hits) >= 40:
+                      break
+          for s in hits:
+              print('  STR:', s[:180])
+          PY
+
+          echo "== Disabling optional non-RequireRun boot tasks =="
+          for rel in \
+            usr/libexec/init_featureflags \
+            usr/libexec/endpointsecurityd \
+            usr/libexec/init_exclavekit \
+            usr/libexec/tzinit \
+            Library/Apple/usr/libexec/finish_demo_restore; do
+            if sudo test -e "$M/$rel"; then
+              if ! sudo test -e "$M/$rel.orig"; then
+                sudo mv "$M/$rel" "$M/$rel.orig"
+              else
+                sudo rm -f "$M/$rel"
+              fi
+              echo "  renamed /$rel -> /$rel.orig"
+            fi
+          done
+
+          echo "== Pre-creating runtime directories =="
+          for d in \
+            "$M/private/var/log/com.apple.xpc.launchd" \
+            "$M/private/var/folders" \
+            "$M/private/var/db/FeatureFlags" \
+            "$M/private/var/db/loginwindow"; do
+            sudo mkdir -p "$d"
+            sudo chown 0:0 "$d"
+            sudo chmod 755 "$d"
+          done
+          if sudo test -e "$M/private/var/db/timezone/zoneinfo/UTC"; then
+            sudo ln -sfn /var/db/timezone/zoneinfo/UTC "$M/private/etc/localtime"
+          fi
+
+          echo "== Patching LaunchDaemons & LaunchAgents =="
+          sudo python3 - "$M" <<'PY'
+          import glob, os, plistlib, sys
+          M = sys.argv[1]
+          stripped = []
+          ws_ok = ssh_ok = lw_ok = False
+          patterns = (
+              'System/Library/LaunchDaemons/*.plist',
+              'System/Library/LaunchAgents/*.plist',
+              'Library/Apple/System/Library/LaunchDaemons/*.plist',
+              'Library/LaunchDaemons/*.plist',
+          )
+          for pat in patterns:
+              for p in sorted(glob.glob(os.path.join(M, pat))):
+                  try:
+                      with open(p, 'rb') as f:
+                          d = plistlib.load(f)
+                  except Exception:
+                      continue
+                  if not isinstance(d, dict):
+                      continue
+                  changed = False
+                  for k in ('_PanicOnCrash', 'PanicOnNonZeroExit', 'PanicOnConsecutiveCrash'):
+                      if k in d:
+                          d.pop(k, None)
+                          stripped.append(f'{os.path.basename(p)}:{k}')
+                          changed = True
+                  bn = os.path.basename(p)
+                  if bn in ('com.apple.endpointsecurity.endpointsecurityd.plist', 'com.apple.cryptexd.plist'):
+                      if d.get('Disabled') is not True:
+                          d['Disabled'] = True
+                          changed = True
+                  if bn == 'com.apple.loginwindow.plist':
+                      d['StandardOutPath'] = '/dev/console'
+                      d['StandardErrorPath'] = '/dev/console'
+                      changed = True
+                      lw_ok = True
+                  if bn == 'com.apple.WindowServer.plist':
+                      ws_ok = (d.get('StandardOutPath') == '/dev/console' and d.get('StandardErrorPath') == '/dev/console')
+                  if bn == 'com.unixnu.sshd.plist':
+                      ssh_ok = (d.get('StandardOutPath') == '/dev/console' and d.get('StandardErrorPath') == '/dev/console')
+                  if changed:
+                      with open(p, 'wb') as f:
+                          plistlib.dump(d, f)
+                      os.chmod(p, 0o644)
+          print(f'stripped panic keys ({len(stripped)}): {stripped[:30]}')
+          print(f'console logging checks: loginwindow={lw_ok} WindowServer={ws_ok} sshd={ssh_ok}')
+          assert ws_ok and ssh_ok, 'missing WindowServer or sshd console logging'
+          PY
+
+          echo "== Verifying key files, owners & assertions =="
+          sudo stat -c '%u:%g %a %n' \
+            "$M/Users/macos" \
+            "$M/private/var/db/dslocal/nodes/Default/users/macos.plist" \
+            "$M/private/etc/kcpassword" \
+            "$M/Library/Preferences/com.apple.loginwindow.plist" \
+            "$M/Library/Preferences/com.apple.WindowServer.plist" \
+            "$M/System/Library/Extensions/Chlorophyll.bundle" \
+            "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+          test "$(sudo stat -c '%u:%g' "$M/Users/macos")" = "501:20"
+          sudo test -f "$M/private/var/db/dslocal/nodes/Default/users/macos.plist"
+          sudo test -f "$M/private/etc/kcpassword"
+          sudo test -f "$M/Library/Preferences/com.apple.loginwindow.plist"
+          sudo test -f "$M/Library/Preferences/com.apple.WindowServer.plist"
+          sudo test -d "$M/System/Library/Extensions/Chlorophyll.bundle"
+          sudo test -f "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+          sudo test ! -e "$M/usr/libexec/init_featureflags"
+
+          sync
+          sudo umount "$M"
+          sudo losetup -d "$RDEV" || true
+
+          fsck.hfsplus -f -n "$WORK/macos15-desktop.img" 2>&1 | tee /tmp/fsck-patch.log | tail -15
+          grep -q "The volume MACOS15 appears to be OK" /tmp/fsck-patch.log
+          ls -lh "$WORK/macos15-desktop.img"
+          sha256sum "$WORK/macos15-desktop.img"
+
+          zstd -q -T0 -3 "$WORK/macos15-desktop.img" -o "$WORK/upload/macos15-desktop.img.zst"
+          rm -f "$WORK/macos15-desktop.img"
+          cd "$WORK/upload"
+          split -b 1800M macos15-desktop.img.zst macos15-desktop.img.zst.part-
+          rm -f macos15-desktop.img.zst
+          ls -lh
+          sha256sum ./*
+
+      - name: Upload patched desktop root artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
