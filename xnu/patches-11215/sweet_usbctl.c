@@ -37,13 +37,16 @@
 #include <netinet/in.h>
 #include <kern/thread.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>     /* PE_halt_restart, kPEHaltCPU (C-safe: its C++ parts are under __cplusplus) */
 #include <pexpert/pexpert.h>
 #include <sys/sweet_usbctl.h>
 
 #if defined(__arm64__)
 
-extern int reboot_kernel(int howto, char *message);
+extern int reboot_kernel(int howto, char *message);    /* sys/reboot.h, XNU_KERNEL_PRIVATE */
 extern void delay(int usec);
+/* bsd/kern/kern_newsysctl.c; no header declares it for this file (bsd/sys/sysctl.h has only the user-space one) */
+extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 
 static char usbctl_key[65];
 static size_t usbctl_keylen;
