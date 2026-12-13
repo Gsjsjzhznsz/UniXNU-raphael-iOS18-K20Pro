@@ -175,6 +175,117 @@ def transform_macho(src_path, dst_path, name):
     os.chmod(dst_path, 0o755)
 
 
+def _enc_adr(rd, pc, target):
+    imm = target - pc
+    if not (-(1 << 20) <= imm < (1 << 20)):
+        raise ValueError(f"ADR out of range: pc=0x{pc:x} target=0x{target:x}")
+    immlo = imm & 0x3
+    immhi = (imm >> 2) & 0x7FFFF
+    return 0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def _enc_adrp(rd, pc, target_page):
+    imm = (target_page - (pc & ~0xFFF)) >> 12
+    if not (-(1 << 20) <= imm < (1 << 20)):
+        raise ValueError(f"ADRP out of range: pc=0x{pc:x} page=0x{target_page:x}")
+    immlo = imm & 0x3
+    immhi = (imm >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def _enc_add_imm(rd, rn, imm12):
+    if not (0 <= imm12 < (1 << 12)):
+        raise ValueError(f"ADD imm12 out of range: 0x{imm12:x}")
+    return 0x91000000 | (imm12 << 10) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+
+
+def _enc_bl(pc, target):
+    diff = target - pc
+    if diff & 3 or not (-(1 << 27) <= diff < (1 << 27)):
+        raise ValueError(f"BL out of range: pc=0x{pc:x} target=0x{target:x}")
+    return 0x94000000 | ((diff >> 2) & 0x3FFFFFF)
+
+
+def _patch_bundle_chlorophyll(dst_bin):
+    """Replace the dlopen constructor in Chlorophyll.bundle with ObjC selector registration."""
+    sel_get_uid = 0x1034C
+    class_add_method = 0x0FC6C
+    bgmtl_device_cls = 0x1E718
+    code_base = 0x16C00
+    noop_ret = 0x16C80
+    str_base = 0x16C90
+
+    with open(dst_bin, "r+b") as f:
+        buf = bytearray(f.read())
+        init_off = struct.unpack_from("<I", buf, 0x11840)[0]
+        if init_off != code_base:
+            raise ValueError(f"{dst_bin}: expected __init_offsets 0x{code_base:x}, got 0x{init_off:x}")
+
+        buf[code_base:0x17000] = b"\x00" * (0x17000 - code_base)
+
+        specs = (
+            ("_setAcceleratorService:", "v24@0:8@16"),
+            ("_removeRequested", "v16@0:8"),
+            ("_wasRemoved", "v16@0:8"),
+        )
+        str_addrs = {}
+        cur_str = str_base
+        for sel_s, type_s in specs:
+            for s in (sel_s, type_s):
+                if s not in str_addrs:
+                    raw = s.encode("ascii") + b"\x00"
+                    buf[cur_str:cur_str + len(raw)] = raw
+                    str_addrs[s] = cur_str
+                    cur_str += len(raw)
+        if cur_str > 0x17000:
+            raise ValueError(f"string table overflow: 0x{cur_str:x}")
+
+        words = [
+            0xA9BE4FF4,  # stp x20, x19, [sp, #-0x20]!
+            0xA9017BFD,  # stp x29, x30, [sp, #0x10]
+            0x910043FD,  # add x29, sp, #0x10
+        ]
+        pc = code_base + len(words) * 4
+        words.append(_enc_adrp(19, pc, bgmtl_device_cls & ~0xFFF))
+        pc += 4
+        words.append(_enc_add_imm(19, 19, bgmtl_device_cls & 0xFFF))
+        pc += 4
+        words.append(_enc_adr(20, pc, noop_ret))
+        pc += 4
+
+        for sel_s, type_s in specs:
+            words.append(_enc_adr(0, pc, str_addrs[sel_s]))
+            pc += 4
+            words.append(_enc_bl(pc, sel_get_uid))
+            pc += 4
+            words.extend((
+                0xAA0003E1,  # mov x1, x0
+                0xAA1303E0,  # mov x0, x19 (BGMTLDevice)
+                0xAA1403E2,  # mov x2, x20 (noop_ret)
+            ))
+            pc += 12
+            words.append(_enc_adr(3, pc, str_addrs[type_s]))
+            pc += 4
+            words.append(_enc_bl(pc, class_add_method))
+            pc += 4
+
+        words.extend((
+            0xA9417BFD,  # ldp x29, x30, [sp, #0x10]
+            0xA8C24FF4,  # ldp x20, x19, [sp], #0x20
+            0xD65F03C0,  # ret
+        ))
+        end_pc = code_base + len(words) * 4
+        if end_pc > noop_ret:
+            raise ValueError(f"bundle ctor overflowed noop_ret: 0x{end_pc:x} > 0x{noop_ret:x}")
+
+        struct.pack_into(f"<{len(words)}I", buf, code_base, *words)
+        struct.pack_into("<I", buf, noop_ret, 0xD65F03C0)  # ret
+
+        f.seek(0)
+        f.write(buf)
+        f.truncate()
+
+
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
@@ -230,19 +341,7 @@ def main():
             dst_bin = os.path.join(macos_dir, dst_name)
             shutil.copy2(src_bin, dst_bin)
             if src_name == "bgmtl-inject.dylib":
-                # Patch __init_offsets target so dlopen() inside Metal.framework's
-                # global lock does not re-enter MTLCopyAllDevices() via bgmtl_inject_init.
-                with open(dst_bin, "r+b") as f:
-                    buf = bytearray(f.read())
-                    init_off = struct.unpack_from("<I", buf, 0x11840)[0]
-                    if init_off != 0x16C00:
-                        raise ValueError(
-                            f"{dst_name}: expected __init_offsets 0x16c00, got 0x{init_off:x}"
-                        )
-                    struct.pack_into("<I", buf, 0x16C00, 0xD65F03C0)  # ret
-                    f.seek(0)
-                    f.write(buf)
-                    f.truncate()
+                _patch_bundle_chlorophyll(dst_bin)
             os.chmod(dst_bin, 0o755)
             subprocess.run([sys.executable, pacstrip, "--sign", dst_bin], check=True)
         print(f"ok: {bundle_dir}")
