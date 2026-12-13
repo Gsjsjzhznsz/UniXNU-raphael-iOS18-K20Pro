@@ -1,0 +1,19 @@
+sweet_reboot: let kernel callers set kern.sweet_reboot_mode (CTLFLAG_KERN)
+
+sysctl_root() refuses a sysctl coming from inside the kernel (kernel_sysctlbyname) with EPERM unless
+the OID carries CTLFLAG_KERN. sweet_usbctl (patch 0303) sets the reboot mode that way before a
+reboot over the USB link, and got EPERM on the phone ("ERR reboot mode not set (1)").
+User space (sysctl -w as root) is unchanged.
+
+diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
+--- a/bsd/dev/sweet_reboot.c
++++ b/bsd/dev/sweet_reboot.c
+@@ -126,7 +126,7 @@
+ }
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_reboot_mode,
+-    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sr_sysctl, "A",
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, 0, 0, sr_sysctl, "A",
+     "Reboot mode of the next reboot: bootloader (fastboot), recovery, bergamota, normal");
+ 
+ /* PSCI SYSTEM_RESET (SMCCC 1.0): fallback when PS_HOLD does not reset. */

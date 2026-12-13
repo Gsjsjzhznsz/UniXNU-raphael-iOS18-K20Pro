@@ -37,7 +37,7 @@ def fastboot(*args, timeout=20):
         return None
     try:
         r = subprocess.run([fb, *args], capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):     # OSError: $FASTBOOT points nowhere / not runnable here
         return None
     return r
 
