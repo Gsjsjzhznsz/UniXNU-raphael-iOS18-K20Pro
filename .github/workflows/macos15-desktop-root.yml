@@ -96,15 +96,22 @@ jobs:
           SRC=""
           for vol in 0 1 2 3; do
             sudo umount -l /mnt/os.apfs 2>/dev/null || true
-            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/os.apfs 2>/dev/null; then
+            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/os.apfs; then
+              for _ in $(seq 1 30); do
+                sudo mountpoint -q /mnt/os.apfs && break
+                sleep 0.5
+              done
               for cand in /mnt/os.apfs/root /mnt/os.apfs; do
-                if [ -e "$cand/sbin/launchd" ] && [ -d "$cand/System/Library/CoreServices" ]; then
+                if sudo test -e "$cand/sbin/launchd" && sudo test -d "$cand/System/Library/CoreServices"; then
                   SRC="$cand"
                   echo "mounted OS volume=$vol at $SRC"
                   break 2
                 fi
               done
-              echo "vol=$vol contents:"; ls -la /mnt/os.apfs /mnt/os.apfs/root 2>/dev/null || true
+              echo "vol=$vol contents:"
+              sudo ls -la /mnt/os.apfs /mnt/os.apfs/root 2>&1 || true
+            else
+              echo "apfs-fuse failed for vol=$vol"
             fi
           done
           [ -n "$SRC" ] || { echo "ERROR: could not locate sbin/launchd inside $DMG"; exit 1; }
@@ -224,15 +231,22 @@ jobs:
           CSRC=""
           for vol in 0 1 2; do
             sudo umount -l /mnt/cryptex.apfs 2>/dev/null || true
-            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/cryptex.apfs 2>/dev/null; then
+            if sudo apfs-fuse -v "$vol" "$DMG" /mnt/cryptex.apfs; then
+              for _ in $(seq 1 30); do
+                sudo mountpoint -q /mnt/cryptex.apfs && break
+                sleep 0.5
+              done
               for cand in /mnt/cryptex.apfs/root /mnt/cryptex.apfs; do
-                if ls "$cand/System/Library/dyld/dyld_shared_cache_arm64e"* >/dev/null 2>&1; then
+                if sudo sh -c 'ls "$1"/System/Library/dyld/dyld_shared_cache_arm64e* >/dev/null 2>&1' _ "$cand"; then
                   CSRC="$cand"
                   echo "mounted Cryptex volume=$vol at $CSRC"
                   break 2
                 fi
               done
-              echo "cryptex vol=$vol:"; ls -la /mnt/cryptex.apfs /mnt/cryptex.apfs/root 2>/dev/null || true
+              echo "cryptex vol=$vol:"
+              sudo ls -la /mnt/cryptex.apfs /mnt/cryptex.apfs/root 2>&1 || true
+            else
+              echo "apfs-fuse failed for cryptex vol=$vol"
             fi
           done
           [ -n "$CSRC" ] || { echo "ERROR: no dyld_shared_cache_arm64e in Cryptex"; exit 1; }
