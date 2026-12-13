@@ -1,0 +1,154 @@
+cpufreq: run the governor on raphael (SM8150, three cpufreq-hw domains)
+
+sweet_cpufreq returned at once on any board but beryllium, so on raphael the clusters stayed where ABL
+left them (kern.sweet_cpufreq mode=off) and sweet_input_boost() never armed, which is also what raises
+the GPU floor on touch. CoreAnimation needed 13.5 ms of CPU per frame while scrolling (34 fps).
+Point the domains at the SM8150 block (0x18323000 CPU 0-3, 0x18325800 CPU 4-6, 0x18327800 CPU 7, from
+the MIUI V12.5.2 raphael device tree, qcom,clk-cpu-osm osm_pwrcl/perfcl/perfpcl_base) and loop over
+three domains there. Beryllium is unchanged.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -158,12 +158,13 @@
+ 	uint64_t tis_ns[CPUFREQ_LUT_MAX];
+ 	uint64_t tis_snap[CPUFREQ_LUT_MAX];
+ 	uint64_t prev_idle[4];
+-} cf_dom[2] = {
++} cf_dom[3] = {
+ 	{ "A55", "0-3", 0x17d43000u, 0, 4, 50 },
+ 	{ "A75", "4-7", 0x17d45800u, 4, 4, 100 },
+ };
+ 
+ static bool cf_started;
++static unsigned cf_ndom = 2;            /* 0307: 3 on raphael (SM8150: silver, gold, prime) */
+ static int cf_mode = MODE_OFF;
+ static unsigned cf_ncpus;
+ static unsigned cf_log_secs = 10;
+@@ -475,7 +476,7 @@
+ 	if (cf_mode != MODE_GOV || !cf_in_khz) {
+ 		return;
+ 	}
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < cf_ndom; i++) {
+ 		struct cf_domain *d = &cf_dom[i];
+ 		if (d->state == CF_APPLIED && cf_rd(d, CPUFREQ_PERF_STATE) < d->in_idx) {
+ 			cf_request(d, d->in_idx);
+@@ -544,7 +545,7 @@
+ 		if (t == CPUFREQ_UP_WAIT_S * 10 - 1) {
+ 			printf("SWEET CPUFREQ: only %u/%u CPUs up after %d s, leaving the frequencies alone\n",
+ 			    up, cf_ncpus, CPUFREQ_UP_WAIT_S);
+-			cf_dom[0].state = cf_dom[1].state = CF_SKIPPED;
++			cf_dom[0].state = cf_dom[1].state = cf_dom[2].state = CF_SKIPPED;
+ 			goto out;
+ 		}
+ 		cf_sleep_ms(100);
+@@ -557,17 +558,17 @@
+ 	}
+ 	printf("SWEET CPUFREQ: %u CPUs up; mode %s; A55 %d%%, A75 %d%% of max\n", cf_ncpus,
+ 	    cf_mode == MODE_GOV ? "gov" : "fixed", cf_dom[0].percent, cf_dom[1].percent);
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < cf_ndom; i++) {
+ 		cf_setup(i, &cf_dom[i]);
+ 	}
+-	if (cf_dom[0].state != CF_APPLIED && cf_dom[1].state != CF_APPLIED) {
++	if (cf_dom[0].state != CF_APPLIED && cf_dom[1].state != CF_APPLIED && cf_dom[2].state != CF_APPLIED) {
+ 		goto out;
+ 	}
+ 
+ 	/* Accounting loop (also in fixed mode, slower): time-in-state, load, governor. */
+ 	unsigned period = cf_mode == MODE_GOV ? GOV_PERIOD_MS : FIXED_PERIOD_MS;
+ 	uint64_t last = mach_absolute_time(), last_log = last;
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < cf_ndom; i++) {
+ 		(void)cf_cluster_load(&cf_dom[i], 1);   /* prime prev_idle */
+ 	}
+ 	for (;;) {
+@@ -576,7 +577,7 @@
+ 		uint64_t wall = now - last, wall_ns;
+ 		last = now;
+ 		absolutetime_to_nanoseconds(wall, &wall_ns);
+-		for (unsigned i = 0; i < 2; i++) {
++		for (unsigned i = 0; i < cf_ndom; i++) {
+ 			struct cf_domain *d = &cf_dom[i];
+ 			if (d->state != CF_APPLIED) {
+ 				continue;
+@@ -591,7 +592,7 @@
+ 		absolutetime_to_nanoseconds(now - last_log, &since_log_ns);
+ 		if (cf_log_secs && since_log_ns >= (uint64_t)cf_log_secs * NSEC_PER_SEC) {
+ 			last_log = now;
+-			for (unsigned i = 0; i < 2; i++) {
++			for (unsigned i = 0; i < cf_ndom; i++) {
+ 				if (cf_dom[i].state == CF_APPLIED) {
+ 					cf_log_summary(i, &cf_dom[i]);
+ 				}
+@@ -621,10 +622,34 @@
+ 	char arg[16] = "gov";
+ 	thread_t thread;
+ 
+-	if (!sweet_board_beryllium() || cf_started) {
++	if ((!sweet_board_beryllium() && !sweet_board_raphael()) || cf_started) {
+ 		return;
+ 	}
+ 	cf_started = true;
++	if (sweet_board_raphael()) {
++		/*
++		 * 0307: raphael (SM8150) has the same "qcom,cpufreq-hw" v1 block in three frequency domains
++		 * (MIUI V12.5.2 raphael DT, /soc/qcom,cpucc "qcom,clk-cpu-osm" osm_pwrcl_base / osm_perfcl_base /
++		 * osm_perfpcl_base, the windows mainline Linux drives as qcom,cpufreq-hw): 0x18323000 CPU 0-3
++		 * (Cortex-A55), 0x18325800 CPU 4-6 (Cortex-A76 gold), 0x18327800 CPU 7 (Cortex-A76 prime).
++		 * Without this the clusters stayed where ABL left them (kern.sweet_cpufreq mode=off) and the
++		 * touch boost, which also raises the GPU floor, never ran. The LUT and ENABLE checks in
++		 * cf_setup() still decide per domain; the prime core follows the gold policy.
++		 */
++		cf_dom[0].pa = 0x18323000u;
++		cf_dom[1].name = "A76";
++		cf_dom[1].cpus = "4-6";
++		cf_dom[1].pa = 0x18325800u;
++		cf_dom[1].first_cpu = 4;
++		cf_dom[1].ncpu = 3;
++		cf_dom[2].name = "A76+";
++		cf_dom[2].cpus = "7";
++		cf_dom[2].pa = 0x18327800u;
++		cf_dom[2].first_cpu = 7;
++		cf_dom[2].ncpu = 1;
++		cf_dom[2].percent = 100;
++		cf_ndom = 3;
++	}
+ 	{
+ 		int on = 1, ms = 300, khz = 1766400;
+ 
+@@ -645,7 +670,7 @@
+ 	(void)PE_parse_boot_argn("sweetamp_prio", &cf_amp_pri, sizeof(cf_amp_pri));
+ 	if (!strcmp(arg, "off") || !strcmp(arg, "0")) {
+ 		cf_mode = MODE_OFF;
+-		cf_dom[0].state = cf_dom[1].state = CF_OFF;
++		cf_dom[0].state = cf_dom[1].state = cf_dom[2].state = CF_OFF;
+ 		printf("SWEET CPUFREQ: off (sweetcpufreq=%s), frequencies left as the firmware set them\n", arg);
+ 		if (cf_amp) {
+ 			goto start;     /* the thread only does the core steering */
+@@ -656,6 +681,7 @@
+ 		cf_mode = MODE_FIXED;
+ 		cf_dom[0].percent = cf_percent_arg("sweetcpufreq_little", 40);
+ 		cf_dom[1].percent = cf_percent_arg("sweetcpufreq_big", 100);
++		cf_dom[2].percent = cf_dom[1].percent;
+ 	} else {
+ 		if (strcmp(arg, "gov") && strcmp(arg, "1")) {
+ 			printf("SWEET CPUFREQ: unknown sweetcpufreq=%s, using gov\n", arg);
+@@ -663,6 +689,7 @@
+ 		cf_mode = MODE_GOV;
+ 		cf_dom[0].percent = cf_percent_arg("sweetcpufreq_little_max", 50);
+ 		cf_dom[1].percent = cf_percent_arg("sweetcpufreq_big_max", 100);
++		cf_dom[2].percent = cf_dom[1].percent;
+ 	}
+ 	int v = 10;
+ 	(void)PE_parse_boot_argn("sweetcpufreq_log", &v, sizeof(v));
+@@ -707,7 +734,7 @@
+ 	    cf_amp_on ? "on" : "off", cf_amp_big, cf_amp_pri,
+ 	    cf_in_hold_abs ? "on" : "off", cf_in_khz, cf_in_ms, cf_in_events,
+ 	    (unsigned)(cf_in_hold_abs && mach_absolute_time() < cf_in_until));
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < cf_ndom; i++) {
+ 		const struct cf_domain *d = &cf_dom[i];
+ 		const char *st = d->state == CF_OFF ? "off" : d->state == CF_PENDING ? "pending" :
+ 		    d->state == CF_SKIPPED ? "skipped" : "applied";
