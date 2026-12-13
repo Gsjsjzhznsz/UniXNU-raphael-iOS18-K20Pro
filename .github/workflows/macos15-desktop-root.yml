@@ -10,7 +10,7 @@ on:
       size:
         description: Root image size passed to truncate/mkfs.hfsplus
         required: false
-        default: "14848M"
+        default: "15360M"
       strip_cache:
         description: PAC-strip the SystemOS dyld_shared_cache_arm64e (and subcaches)
         required: false
@@ -125,6 +125,7 @@ jobs:
 
           cat > /tmp/os-excludes.txt <<'EXCL'
           /System/Library/Speech/Voices/**
+          /System/Library/SpeechBase/**
           /System/Library/AssetsV2/**
           /System/Library/PreinstalledAssetsV2/**
           /System/Library/LinguisticData/**
@@ -132,16 +133,51 @@ jobs:
           /System/Library/Screen Savers/**
           /System/Library/Caches/**
           /System/Library/DriverKit/**
+          /System/Library/DriverExtensions/**
           /System/Library/KernelCollections/**
           /System/Library/Kernels/**
           /System/Library/PrelinkedKernels/**
-          /System/Library/Desktop Pictures/*.mov
+          /System/Library/Extensions/**
+          /System/Library/Templates/**
+          /System/Library/Desktop Pictures/**
+          /System/Library/Fonts/Supplemental/**
+          /System/Library/Assistant/**
+          /System/Library/Components/**
+          /System/Library/ExtensionKit/Extensions/**
+          /System/Library/Isp/**
+          /System/Library/Perl/**
+          /System/Library/Audio/**
+          /System/Library/OnBoardingBundles/**
+          /System/Library/Automator/**
+          /System/Library/ScreenReader/**
+          /System/Library/Photos/**
           /System/Library/dyld/dyld_shared_cache_*
           /System/Library/Caches/com.apple.dyld/**
           /System/Library/Cryptexes/**
           /System/DriverKit/**
+          /System/iOSSupport/**
+          /usr/standalone/**
+          /usr/share/man/**
+          /usr/share/doc/**
+          /usr/share/vim/**
+          /usr/share/emacs/**
           /Library/Application Support/Apple/AssetCache/**
           *.dSYM/
+          *.espresso.weights
+          *.espresso.net
+          *.mlmodelc/**
+          *.mlpackage/**
+          *.anec
+          *.onnx
+          *.gguf
+          /System/Library/PrivateFrameworks/CoreSpeech*.framework/**
+          /System/Library/PrivateFrameworks/Siri*.framework/**
+          /System/Library/PrivateFrameworks/ProVideo*.framework/**
+          /System/Library/PrivateFrameworks/MediaAnalysis*.framework/**
+          /System/Library/PrivateFrameworks/PhotoAnalysis*.framework/**
+          /System/Library/PrivateFrameworks/GenerativeModels*.framework/**
+          /System/Library/PrivateFrameworks/GeoServices.framework/Versions/A/Resources/**
+          /System/Library/PrivateFrameworks/VectorKit.framework/Versions/A/Resources/**
           /System/Applications/Music.app/**
           /System/Applications/TV.app/**
           /System/Applications/Books.app/**
@@ -205,12 +241,46 @@ jobs:
 
           # Do not pass -X: apfs-fuse exposes APFS decmpfs/provenance xattrs unnecessary on HFS+.
           sudo rsync -aHA --numeric-ids --exclude-from=/tmp/os-excludes.txt "$SRC/" /mnt/macosroot/
+
+          # Ensure top-level mutable roots are real directories before merging Templates/Data directly once.
+          for top in private Library Users Applications; do
+            if [ -L "/mnt/macosroot/$top" ]; then
+              sudo rm -f "/mnt/macosroot/$top"
+            fi
+            sudo mkdir -p "/mnt/macosroot/$top"
+          done
+          if sudo test -d "$SRC/System/Library/Templates/Data"; then
+            sudo rsync -aHA --numeric-ids --ignore-existing \
+              --exclude='/Library/Audio/**' \
+              --exclude='/Library/Desktop Pictures/**' \
+              --exclude='/Library/Screen Savers/**' \
+              --exclude='/Library/Application Support/Apple/**' \
+              "$SRC/System/Library/Templates/Data/" /mnt/macosroot/
+          fi
+
+          # Keep Solid Colors + at most one static wallpaper <= 25 MiB instead of 771 MiB Desktop Pictures.
+          sudo mkdir -p "/mnt/macosroot/System/Library/Desktop Pictures"
+          if sudo test -d "$SRC/System/Library/Desktop Pictures/Solid Colors"; then
+            sudo rsync -aHA --numeric-ids \
+              "$SRC/System/Library/Desktop Pictures/Solid Colors/" \
+              "/mnt/macosroot/System/Library/Desktop Pictures/Solid Colors/"
+          fi
+          ONE_WALL=$(sudo find "$SRC/System/Library/Desktop Pictures" -maxdepth 1 -type f \( -name '*.heic' -o -name '*.jpg' -o -name '*.png' \) -size -26214400c -print -quit || true)
+          if [ -n "$ONE_WALL" ]; then
+            sudo cp -a "$ONE_WALL" "/mnt/macosroot/System/Library/Desktop Pictures/"
+          fi
+
           sudo umount /mnt/os.apfs || sudo umount -l /mnt/os.apfs
           rm -f "$DMG" /tmp/os-excludes.txt
 
           echo "== OS copy complete =="
           df -h /mnt/macosroot
-          sudo du -sh /mnt/macosroot/System/Library/* 2>/dev/null | sort -hr | head -25 || true
+          sudo du -sh /mnt/macosroot/* 2>/dev/null | sort -hr | head -15 || true
+          sudo du -sh /mnt/macosroot/System/Library/* 2>/dev/null | sort -hr | head -20 || true
+          sudo du -sh /mnt/macosroot/System/Library/PrivateFrameworks/* 2>/dev/null | sort -hr | head -20 || true
+          AVAIL_MB=$(df -BM --output=avail /mnt/macosroot | tail -1 | tr -dc '0-9')
+          echo "Available space before Stage B: ${AVAIL_MB} MiB"
+          [ "${AVAIL_MB:-0}" -ge 5200 ] || { echo "ERROR: only ${AVAIL_MB} MiB free before 4.5 GiB dyld cache (need >= 5200 MiB)"; exit 1; }
           test -x /mnt/macosroot/sbin/launchd
           test -d /mnt/macosroot/System/Library/CoreServices/Finder.app
           test -d /mnt/macosroot/System/Library/CoreServices/Dock.app
@@ -540,6 +610,11 @@ jobs:
               if bn == 'com.apple.WindowServer.plist':
                   d['StandardOutPath'] = '/dev/console'
                   d['StandardErrorPath'] = '/dev/console'
+                  env = dict(d.get('EnvironmentVariables') or {})
+                  env['CA_DISABLE_FRAMEBUFFER_COMPRESSION'] = '1'
+                  env['BGMTL_SYNC'] = '1'
+                  env['BGMTL_TRACE'] = '1'
+                  d['EnvironmentVariables'] = env
                   changed = True
               if bn == 'com.apple.cryptexd.plist':
                   d['Disabled'] = True
@@ -549,6 +624,26 @@ jobs:
                       plistlib.dump(d, f)
                   os.chmod(p, 0o644)
           print('stripped _PanicOnCrash from:', len(stripped), stripped[:20])
+
+          # Disable compressed IOSurface framebuffer ('b3a8') globally so SkyLight uses uncompressed BGRA.
+          no_comp = {
+              'CAEnableFramebufferCompression': False,
+              'CAEnableIOSurfaceCompression': False,
+              'CAEnableDeepFramebuffer': False,
+          }
+          for pref in ('com.apple.WindowServer.plist', '.GlobalPreferences.plist'):
+              pp = os.path.join(M, 'Library/Preferences', pref)
+              cur = {}
+              if os.path.isfile(pp):
+                  try:
+                      with open(pp, 'rb') as f:
+                          cur = plistlib.load(f)
+                  except Exception:
+                      cur = {}
+              cur.update(no_comp)
+              with open(pp, 'wb') as f:
+                  plistlib.dump(cur, f, fmt=plistlib.FMT_BINARY)
+              os.chmod(pp, 0o644)
           PY
 
           test -f "$M/private/var/db/dslocal/nodes/Default/users/macos.plist"
