@@ -1,0 +1,56 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -40,6 +40,7 @@
+ #include <kern/clock.h>
+ #include <security/mac_policy.h>
+ #include <IOKit/IOBSD.h>
++#include <sys/sysctl.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+ void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
+@@ -586,7 +587,8 @@
+  * qtn_proc_apply_to_self() -> __mac_syscall("Quarantine", 0x57, arg) and
+  * exit(254) when no Quarantine policy is registered. Accept apply ops (0),
+  * report query ops as not quarantined (ENOENT), and return ENOPOLICY for
+- * responsibility ops (0xb4..0xbb) to preserve default fallback behavior.
++ * responsibility getter ops (0xb4, 0xb6) while accepting 0xb5
++ * (responsibility_init, where xpcproxy asserts == 0 on Application XPC).
+  */
+ static uint64_t sweet_quarantine_ops_seen[4];
+ 
+@@ -604,6 +606,7 @@
+ 	case 0x53: /* file_apply_to_fd */
+ 	case 0x56: /* proc_apply_to_pid */
+ 	case 0x57: /* proc_apply_to_self */
++	case 0xb5: /* responsibility_init (xpcproxy asserts == 0 on Application XPC services) */
+ 		return 0;
+ 	case 0x50: /* file_init_with_path */
+ 	case 0x52: /* file_init_with_fd */
+@@ -627,6 +630,26 @@
+ 
+ static mac_policy_handle_t sweet_quarantine_mac_handle;
+ 
++/*
++ * macOS securityd (AtomicFile / MDS) queries sysctlbyname("security.mac.sandbox.sentinel")
++ * after opening /private/var/db/mds/system/mdsObject.db and aborts with
++ * CSSMERR_DL_MDS_ERROR (-2147414013) on ENOENT when Sandbox.kext is absent.
++ */
++static int
++sweet_sandbox_sentinel_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[] = ".sb-53574554";
++	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++
++SYSCTL_DECL(_security_mac);
++SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
++    "SWEET Sandbox");
++SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, sentinel,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sweet_sandbox_sentinel_sysctl, "A", "SWEET Sandbox sentinel");
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
