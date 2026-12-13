@@ -1,0 +1,77 @@
+fb: complete swaps that will never be scanned (honest SwapWait froze the UI)
+
+Under the GPU scanout CoreAnimation draws into the surface the panel still reads unless SwapWait waits
+for the latch (sweetfb_swapsync=1; iOS 18 ignores the +0x18 in-use hold, the whole screen flickers).
+With that wait a swap that never reaches the pipe never completed: dropped at the GPU gate, copied
+into the panel memory the pipe no longer reads, or layerless. SwapWait answered kIOReturnBusy for ever
+and the UI froze (58 swaps, 2812 swap_wait_timeouts). Mark such swaps complete when that is known.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -555,6 +555,7 @@
+ 	IOReturn      swapWait(uint32_t id);
+ 	IOReturn      swapWaitInner(uint32_t id);
+ 	bool          swapReady(uint32_t id);
++	void          swapNeverScanned(uint32_t id);     /* 0306 */
+ 	/*
+ 	 * Display path statistics (patch 0210, sysctl kern.sweet_fb). Totals since
+ 	 * boot; once a second the window since the last publish is turned into
+@@ -1438,8 +1439,10 @@
+ 				fb->fDirty = false;
+ 				memcpy(taken, fb->fPendHold, sizeof(taken));
+ 				bzero(fb->fPendHold, sizeof(fb->fPendHold));
++				const uint32_t dropId = get32(fb->fPending, 0x50);
+ 				IOLockUnlock(fb->fLock);
+ 				sweet_hold_release(taken);
++				fb->swapNeverScanned(dropId);   /* 0306 */
+ 				return;
+ 			}
+ 		}
+@@ -2459,6 +2462,28 @@
+ }
+ 
+ /*
++ * 0306: with honest swap completion (sweetfb_swapsync=1) under the GPU scanout a swap is complete when
++ * its frame latched. A swap that never reaches the pipe never latches: dropped at the GPU gate (0279),
++ * copied into the panel memory the pipe no longer reads, or a layerless swap that keeps the shown frame
++ * (0233). SwapWait then answered kIOReturnBusy for ever and CoreAnimation stopped drawing (raphael:
++ * 58 swaps, 2812 swap_wait_timeouts, the UI froze on the way to the home screen). Such a swap is
++ * complete as soon as it is known that it will not be scanned.
++ */
++void
++AppleCLCD::swapNeverScanned(uint32_t id)
++{
++	if (!fScanout || id == 0) {
++		return;
++	}
++	if ((int32_t)(id - __atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE)) > 0) {
++		__atomic_store_n(&fSwapDone, id, __ATOMIC_RELEASE);
++		if (struct sweet_fb_trace_rec *tr = sweet_fb_trace_of(id)) {
++			tr->done = mach_absolute_time();
++		}
++	}
++}
++
++/*
+  * A frame is queued (CTL flush bits set): poll for its latch every 500 us on the work loop, so the older surfaces are
+  * released (zcPoll, at the top of swapFired) within half a millisecond of the vsync and the vsync phase is learned
+  * (midpoint of the polling interval) without any caller having to wait for it.
+@@ -3973,6 +3998,7 @@
+ 		fSt.emptySwaps++;
+ 		if (!fEmptyBlackArmed) {
+ 			fSt.emptyKept++;
++			swapNeverScanned(fCurSwapID);  /* 0306 */
+ 			return;
+ 		}
+ 	}
+@@ -4128,6 +4154,9 @@
+ 		fHudCopyMaxAbs = tcpd;
+ 	}
+ 	fCopyFrames++;
++	if (!fFlip) {
++		swapNeverScanned(fCurSwapID);  /* 0306: under the GPU scanout the pipe does not read the panel memory */
++	}
+ 	if (fZc && ((fZcFrames + fCopyFrames) & 255) == 0) {
+ 		zcStats("counters");
+ 	}
