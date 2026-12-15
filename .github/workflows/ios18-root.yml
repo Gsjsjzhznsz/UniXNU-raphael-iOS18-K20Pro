@@ -73,12 +73,18 @@ jobs:
           command -v apfs-fuse && apfs-fuse --help >/dev/null 2>&1 || true
 
       - name: Install the ipsw CLI (partial IPSW download + AEA decryption)
+        env:
+          # Unauthenticated API calls share the runner IP's 60/hour limit and come back without "assets".
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -sL https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
+          curl -sL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
           URL=$(python3 - <<'PY'
-          import json
+          import json, sys
           r = json.load(open('/tmp/ipsw.json'))
+          if 'assets' not in r:
+              sys.exit('GitHub API: %s' % r.get('message', r))
           for a in r['assets']:
               n = a['name']
               if n.startswith('ipsw_') and 'linux_x86_64' in n and n.endswith('.deb'):
