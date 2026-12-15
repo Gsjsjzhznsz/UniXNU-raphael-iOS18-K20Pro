@@ -49,6 +49,10 @@ class Sparse:
         for i in range(nch):
             self.f.seek(pos)
             t, _res, a, b = struct.unpack("<HHII", self.f.read(CHUNK_HDR_SZ))
+            if t == CHUNK_FILL:
+                # blocks() reads every non-RAW chunk as zeros: only right for a zero fill of 16 bytes
+                if b != CHUNK_HDR_SZ + 4 or struct.unpack("<I", self.f.read(4))[0] != 0:
+                    raise SystemExit("%s: chunk %d: FILL that is not a 16-byte zero fill" % (path, i))
             self.chunks.append((t, a, b, pos + CHUNK_HDR_SZ, block))
             if piece and i == 0:
                 # absolute start block, not a length
@@ -90,7 +94,7 @@ def main():
     if not names:
         raise SystemExit("no pieces in " + pdir)
 
-    covered = [0] * src.total_blocks
+    covered = bytearray(src.total_blocks)       # 0, 1, 2 (= twice or more): a ~200 GiB root has ~55M blocks
     bad = 0
     for name in names:
         path = os.path.join(pdir, name)
@@ -112,15 +116,17 @@ def main():
                       % (name, block))
         print("  %-12s blocks %8d..%-8d (%d blocks, %.3f GiB)"
               % (name, prefix, prefix + nblocks, nblocks, nblocks * piece.blk / 2 ** 30))
-        for b in range(prefix, prefix + nblocks):
-            covered[b] += 1
+        if prefix + nblocks > src.total_blocks:
+            raise SystemExit("%s: covers blocks past the end of the source" % name)
+        seg = covered[prefix:prefix + nblocks]
+        covered[prefix:prefix + nblocks] = seg.translate(bytes([1, 2, 2] + [2] * 253))
 
-    gaps = [b for b, c in enumerate(covered) if c == 0]
-    dups = [b for b, c in enumerate(covered) if c > 1]
+    gaps = [b for b, c in enumerate(covered) if c == 0][:10] if covered.count(0) else []
+    dups = [b for b, c in enumerate(covered) if c > 1][:10] if covered.count(2) else []
     print()
     print("coverage: %d/%d blocks covered exactly once"
-          % (sum(1 for c in covered if c == 1), src.total_blocks))
-    print("gaps: %d, duplicated: %d" % (len(gaps), len(dups)))
+          % (covered.count(1), src.total_blocks))
+    print("gaps: %d, duplicated: %d" % (covered.count(0), covered.count(2)))
     if gaps:
         print("  first gap at block %d" % gaps[0])
     if dups:

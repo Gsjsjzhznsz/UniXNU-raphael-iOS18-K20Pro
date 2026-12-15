@@ -1,0 +1,48 @@
+name: bgmtl-env.dylib (Chlorophyll backboardd gate)
+
+# Builds tools/raphael/bgmtl-env/bgmtl-env.dylib on its own (the same steps as the "Build bgmtl-env.dylib" step of
+# ios18-root.yml) and uploads it, so Chlorophyll can be staged as the system compositor on a running phone with
+# tools/raphael/chlorophyll/stage_backboardd.py + push_backboardd.sh. Needs clang/ld64.lld 18 (Ubuntu 24.04);
+# pacstrip --sign fetches the SHA-256-pinned Procursus ldid.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/raphael/bgmtl-env/**"
+      - ".github/workflows/bgmtl-env.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (clang 18, ld64.lld 18, llvm 18)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          for b in ld64.lld-18 ld64.lld; do [ -e /usr/bin/$b ] && { real=$b; break; }; done
+          sudo ln -sf /usr/bin/${real:-ld64.lld} /usr/local/bin/ld64.lld-18
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm-18
+          sudo ln -sf /usr/bin/llvm-objdump-18 /usr/local/bin/llvm-objdump-18
+
+      - name: Build bgmtl-env.dylib
+        run: |
+          set -euo pipefail
+          export PATH=/usr/local/bin:$PATH
+          cd tools/raphael/bgmtl-env && bash build.sh
+          ls -l bgmtl-env.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bgmtl-env
+          path: tools/raphael/bgmtl-env/bgmtl-env.dylib
+          if-no-files-found: error

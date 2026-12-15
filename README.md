@@ -16,11 +16,17 @@ Verified on a real Redmi K20 Pro (`raphael`, SM8150, Adreno 640, 8 CPUs):
 | Adreno 640 kernel driver | `sweetgpu=8`: GMU firmware booted (`FW_INIT_RESULT 0xbabeface`), HFI v2 ACKs, zap authenticated, CP NOP/fill tests pass, `SweetAdreno630` published |
 | GPU compositing of the whole UI | `backboardd` links `bgmtl-env.dylib` + `bgmtl-inject.dylib`; `bgmtl-env: BGMTL_BB=1 (Metal)`; `Chlorophyll device registered`; `sweet_fb swaps_s 37` and `kern.sweet_gpu submitted/completed 38513/38513, recoveries 0` |
 | iOS 18 wallpaper on the GPU | `MercuryPosterExtension` + `sweetposterset com.apple.MercuryPoster fluidity.two` |
-| SSH + kernel log over USB | dropbear with this fork's key, kernel log on UDP 5140 |
+| SSH + kernel log over USB | dropbear with **your own** key only (`ssh_pubkey` input; none = no SSH), kernel log on UDP 5140 |
+| Mainland-China IP filter | kernel `sweet_geoblock` (patch 0302): drops traffic from and to APNIC `CN` ranges, see [docs/GEOBLOCK.md](docs/GEOBLOCK.md) |
+| Phone control over USB | kernel `sweet_usbctl` (patch 0303) + `tools/raphael/phonectl.py`: reboot / fastboot / recovery / power off from the PC, see [docs/USBCTL.md](docs/USBCTL.md) |
+
+> This copy was reviewed and changed: the upstream author's SSH key is gone, see
+> **[SECURITY-REVIEW.zh-TW.md](SECURITY-REVIEW.zh-TW.md)**.
 
 CI (`.github/workflows/`): `xnu.yml` builds the kernel, `firmware-only.yml` packs the boot image, `ios18-root.yml`
 builds the Renegade iOS 18 root **and** stages the GPU firmware, Chlorophyll/dylibs, the backboardd compositor and
-the dropbear key into it, `ios18-root-mirror.yml` publishes the 20 GiB image as 1.9 GiB release chunks.
+(only if you give one) your SSH public key into it, `ios18-root-mirror.yml` publishes the 20 GiB image as 1.9 GiB
+release chunks.
 Bring-up notes and the boot-argument sets that work: **[docs/IOS18.md](docs/IOS18.md)**.
 
 Known gaps in this fork at the moment: the boot-time crash storm (cryptexd `libimage4` panic → `ReportCrash` +

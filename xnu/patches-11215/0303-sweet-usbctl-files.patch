@@ -1,0 +1,38 @@
+usbctl: register the USB phone control and start it from bsd_init
+
+The 0303 stage script installs bsd/dev/sweet_usbctl.c and bsd/sys/sweet_usbctl.h; this patch adds
+the source to the SWEET kernel build and calls sweet_usbctl_init() right after
+sweet_geoblock_init(): it installs the power-off path for halts (PSCI SYSTEM_OFF; boot-arg
+sweetpoweroff=0 keeps the old halt) and, only with boot-arg sweetctl=<key>, starts the listener for
+reboot / bootloader / recovery / poweroff commands from the PC over the USB link.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -128,6 +128,7 @@
+ bsd/dev/hakios.apple80211.c		standard
+ bsd/dev/hakios.wifi_shim.c		standard
+ bsd/dev/sweet_geoblock.c		standard
++bsd/dev/sweet_usbctl.c		standard
+ bsd/dev/sweet_a630.c			standard
+ bsd/dev/sweet_a630_pas.c			standard
+ bsd/dev/beryllium_wlan.c		standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -148,6 +148,7 @@
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
+ #include <sys/hakios.input.h>           /* for hakios_wifi_init() */
+ #include <sys/sweet_geoblock.h>         /* for sweet_geoblock_init() */
++#include <sys/sweet_usbctl.h>           /* for sweet_usbctl_init() */
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+@@ -1053,6 +1054,7 @@
+ 		devfs_kernel_mount(mounthere);
+ 		hakios_wifi_init();             /* boot-arg wifi=1: the phone's Wi-Fi (bsd/dev/hakios.wifi.c) */
+ 		sweet_geoblock_init();         /* mainland-China IP filter, geoblock=0 turns it off (bsd/dev/sweet_geoblock.c) */
++		sweet_usbctl_init();           /* power off on halt; sweetctl=<key>: reboot/fastboot/off over USB (bsd/dev/sweet_usbctl.c) */
+ 	}
+ #endif /* DEVFS */
+ 

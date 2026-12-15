@@ -7,8 +7,10 @@
 # 镜像来源是 GitHub release，脚本自己下载并校验 sha256 后再写，写坏会中止。
 set -e
 
-URL=${IMG_URL:-https://github.com/Gsjsjzhznsz/UniXNU-raphael-iOS18-K20Pro/releases/download/rec-v2-20261120/rec-ios18-skywalk-uc-v2.img}
-SHA=9d582cf8995518977ff477bd6dab86e067963f0a3073025f944dc6cc568ed276
+# 不再預設下載原作者 release 裡預先編好的映像：只刷你自己用 CI 建出來的映像。
+# 用法：IMG_URL=<你的映像網址> IMG_SHA256=<它的 sha256> su -c "sh flash-rec-auto.sh"
+URL=${IMG_URL:?set IMG_URL to a recovery image you built yourself}
+SHA=${IMG_SHA256:?set IMG_SHA256 to that image sha256}
 SIZE=67108864
 REBOOT=1
 [ "$1" = "--no-reboot" ] && REBOOT=0

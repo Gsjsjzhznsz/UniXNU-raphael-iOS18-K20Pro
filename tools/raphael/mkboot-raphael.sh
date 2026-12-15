@@ -45,8 +45,15 @@ s = open(p).read()
 assert '"' not in args and len(args) < 1000
 s, n = re.subn(r'(?m)^args = ".*"$', 'args = "' + args + '"', s)
 assert n == 1, f'args lines: {n}'
-s, n = re.subn(r'(?m)^title = ".*"$', 'title = "Redmi K20 Pro - Heartwood"', s)
-assert n == 1, f'title lines: {n}'
+# Newer firmware-only builds add menu entries of type "action" (Restart, Power off) with their own titles:
+# rename only the [[entry]] of type "xnu", the one whose args were just set.
+blocks = re.split(r'(?m)^(?=\[\[entry\]\])', s)
+xnu = [i for i, blk in enumerate(blocks) if re.search(r'(?m)^type = "xnu"$', blk)]
+assert len(xnu) == 1, f'xnu entries: {len(xnu)}'
+assert re.search(r'(?m)^args = ', blocks[xnu[0]]), 'the args line is not in the xnu entry'
+blocks[xnu[0]], n = re.subn(r'(?m)^title = ".*"$', 'title = "Redmi K20 Pro - Heartwood"', blocks[xnu[0]])
+assert n == 1, f'title lines in the xnu entry: {n}'
+s = ''.join(blocks)
 open(p, 'w', newline='\n').write(s)
 PY
 mdel -i "$F" ::/EFI/UniXNU/Payloads/kernel.macho ::/EFI/UniXNU/Payloads/kernel.macho.adt

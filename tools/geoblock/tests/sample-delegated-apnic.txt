@@ -1,0 +1,21 @@
+# Test sample in the delegated-apnic format. NOT real data: the blocks are chosen to exercise merging,
+# non-power-of-two IPv4 counts, other countries, ignored statuses and the summary lines.
+2|apnic|20261212|16|19830613|20261211|+1000
+apnic|*|asn|*|1|summary
+apnic|*|ipv4|*|9|summary
+apnic|*|ipv6|*|5|summary
+apnic|CN|asn|64500|1|20020313|allocated
+apnic|CN|ipv4|1.0.1.0|256|20110414|allocated
+apnic|CN|ipv4|1.0.2.0|512|20110414|allocated
+apnic|HK|ipv4|1.0.4.0|1024|20110412|allocated
+apnic|CN|ipv4|1.0.8.0|2048|20110412|allocated
+apnic|CN|ipv4|1.1.0.0|768|20110412|assigned
+apnic|JP|ipv4|1.1.64.0|16384|20110412|allocated
+apnic|CN|ipv4|10.0.0.0|256|20110412|available
+apnic|CN|ipv4|10.0.1.0|256|20110412|reserved
+apnic|CN|ipv4|223.255.252.0|512|20110412|allocated
+apnic|CN|ipv6|2001:250::|35|20000426|allocated
+apnic|CN|ipv6|2001:250:2000::|35|20000426|allocated
+apnic|CN|ipv6|240e::|20|20100323|allocated
+apnic|TW|ipv6|2001:288::|32|20000822|allocated
+apnic|CN|ipv6|2400:da00::|32|20100105|allocated|A92E1062|e-stats

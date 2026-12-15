@@ -20,6 +20,10 @@ import renegade_platform as rplat  # noqa: E402
 SPARSE_MAGIC = 0xED26FF3A
 RAW, FILL = 0xCAC1, 0xCAC2
 CHUNK_MAX = 4096                      # blocks per RAW chunk (16 MiB at 4K)
+# blocks per FILL chunk (1 GiB at 4K). A root image built to the size of the whole userdata partition (~200 GiB) is
+# mostly one zero run; some bootloaders compute chunk_sz * blk_sz in 32 bits, which overflows past 4 GiB, so long
+# runs are cut into 1 GiB chunks (a few hundred 16-byte chunk headers more, nothing else changes).
+FILL_MAX = 262144
 PIECE = 16 << 20
 
 
@@ -64,7 +68,7 @@ def main():
             for i in range(0, len(piece), bs):
                 b = mv[i:i + bs]
                 if b == zero:
-                    if kind != 'zero':
+                    if kind != 'zero' or run[0] >= FILL_MAX:
                         flush()
                         kind, run = 'zero', [0]
                     run[0] += 1
