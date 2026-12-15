@@ -103,6 +103,9 @@ jobs:
           du -sh research/* 2>/dev/null | head
 
       - name: Fetch the prebuilt berga-tools (dropbear/dash/toybox, sweetnet tools)
+        env:
+          # berga_tools.py sends GH_TOKEN to api.github.com; without it the shared runner IP hits the rate limit (403).
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo -E bash tools/renegade/renegade fetch-tools 2>&1 | tail -20
@@ -126,6 +129,7 @@ jobs:
           # SSH: no key is built in. root_tweaks18.ssh() puts ONLY this key (the ssh_pubkey input) into
           # /var/root/.ssh/authorized_keys; without one, dropbear is installed but not started.
           RENEGADE_SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+          GH_TOKEN: ${{ github.token }}   # in case the build fetches the berga-tools itself (cache miss)
         run: |
           set -euo pipefail
           JOBS="${{ inputs.jobs }}"
