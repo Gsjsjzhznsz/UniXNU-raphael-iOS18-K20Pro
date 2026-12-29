@@ -1,0 +1,20 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -586,7 +586,7 @@
+  * qtn_proc_apply_to_self() -> __mac_syscall("Quarantine", 0x57, arg) and
+  * exit(254) when no Quarantine policy is registered. Accept apply ops (0),
+- * report query ops as not quarantined (ENOENT), and return ENOPOLICY for
++ * report query ops as not quarantined (ENOATTR), and return ENOPOLICY for
+  * responsibility getter ops (0xb4, 0xb6) while accepting 0xb5
+  * (responsibility_init, where xpcproxy asserts == 0 on Application XPC).
+  */
+@@ -612,7 +612,7 @@
+ 	case 0x52: /* file_init_with_fd */
+ 	case 0x54: /* proc_init_with_self */
+ 	case 0x55: /* proc_init_with_pid */
+-		return ENOENT;
++		return ENOATTR;
+ 	default:
+ 		return ENOPOLICY;
+ 	}
