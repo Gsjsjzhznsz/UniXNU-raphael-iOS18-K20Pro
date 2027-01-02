@@ -1,0 +1,467 @@
+bluetooth: port WCN3990 UART/GCC/TLMM/RPMh to raphael (SM8150)
+
+beryllium_wlan.c and sweet_rpmh.c only ran on beryllium (SDM845) with hardcoded
+QUP0 SE6 (0x00898000), TLMM GPIO 45-48, wrapper 0 clocks, Fabia PLL_FRAC (0x38),
+and PM845 LDO rails. Add a raphael (SM8150) parameter table using the verified
+SM8150 WCN3990 values (from UniXNU-andromeda's andromeda_bt.c and raphael's
+0260 touch wrapper 2 clock note):
+
+  - UART SE:    qupv3_se13_4uart @ 0x00c8c000 (wrapper 2 @ 0x00cc0000)
+  - TLMM EAST:  GPIO 43-46 (CTS/RFR/TX/RX, qup13, func 1)
+  - GCC clocks: vote 0x52014 (wrap2 m_ahb bit1, s_ahb bit2, s3 bit7),
+                CBCR 0x1e004 / 0x1e008 / 0x1e4d4, RCG 0x1e4d8
+  - GPLL0:      Trion alpha offset 0x40
+  - RPMh rails: ldoa7 (1800 mV), ldoc2 (1304 mV), ldoc11 (3312 mV)
+
+Beryllium defaults are completely unchanged. Pairs with the existing
+beryllium_bt_hci.c kernel control (com.apple.uart.bluetooth) and sweetbtcompat=1.
+
+diff --git a/bsd/dev/beryllium_wlan.c b/bsd/dev/beryllium_wlan.c
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -411,13 +411,15 @@
+ #define WL_GCC_SIZE     0x00090000u     /* up to 0x18a154 (mss axi) */
+ #define WL_TLMM_E_PA    0x03500000u     /* TLMM 0x3400000 + EAST 0x100000 */
+ #define WL_SE6_PA       0x00898000u     /* uart6 (BT): qup wrap0 SE6, live DT qup_uart@898000 */
++#define WL_SE13_PA_SM8150 0x00c8c000u   /* raphael (SM8150): qupv3_se13_4uart, wrap2 S3 */
++#define WL_QUP2_PA_SM8150 0x00cc0000u   /* raphael (SM8150): geniqup wrapper 2 */
+ #define WL_SMMU_PA      0x15000000u     /* apps_smmu */
+ #define WL_SMEM_PA      0x86000000u     /* smem reserved-memory */
+ #define WL_SMEM_SIZE    0x00200000u
+ #define WL_MUTEX_PA     0x01f40000u     /* tcsr_mutex, stride 0x1000 */
+ #define WL_SMEM_HWLOCK  3u
+ 
+-/* GCC */
++/* GCC (beryllium SDM845 defaults; overridden in beryllium_wlan_init() on raphael SM8150) */
+ #define GCC_VOTE_WRAP0  0x5200cu        /* hlos1 vote enable */
+ #define VOTE_M_AHB      (1u << 6)       /* gcc_qupv3_wrap_0_m_ahb_clk, CBCR 0x17004 */
+ #define VOTE_S_AHB      (1u << 7)       /* gcc_qupv3_wrap_0_s_ahb_clk, CBCR 0x17008 */
+@@ -432,12 +434,32 @@
+ #define QUP_SE_VERSION_2_5      0x20050000u     /* qcom-geni-se.h: oversampling halves from here */
+ #define XO_HZ           19200000ull
+ 
+-/* GPLL0 (Fabia alpha PLL, clk-alpha-pll.c clk_alpha_pll_regs[FABIA]) */
++/* GPLL0 (Fabia on SDM845: frac 0x38; Trion on SM8150: alpha 0x40) */
+ #define PLL_MODE        0x00u
+ #define PLL_L_VAL       0x04u
+ #define PLL_USER_CTL    0x0cu
+ #define PLL_FRAC        0x38u
++#define PLL_ALPHA_SM8150 0x40u
+ #define PLL_LOCK_DET    (1u << 31)
++
++struct wl_bt_pin { unsigned pin, pull, drive; const char *role; };
++struct wl_bt_rail { const char *res; unsigned mv; };
++
++/* Per-SoC WCN3990 Bluetooth UART/GCC/TLMM/RPMh parameters (0310) */
++static uint32_t wl_se_pa = WL_SE6_PA;
++static uint32_t wl_wrap_pa = WL_QUP0_PA;
++static uint32_t wl_gcc_vote = GCC_VOTE_WRAP0;
++static uint32_t wl_vote_m_ahb = VOTE_M_AHB;
++static uint32_t wl_vote_s_ahb = VOTE_S_AHB;
++static uint32_t wl_vote_se = VOTE_S6;
++static uint32_t wl_cbcr_m_ahb = CBCR_M_AHB;
++static uint32_t wl_cbcr_s_ahb = CBCR_S_AHB;
++static uint32_t wl_cbcr_se = CBCR_S6;
++static uint32_t wl_rcg_se = RCG_S6;
++static uint32_t wl_pll_frac_off = PLL_FRAC;
++static const struct wl_bt_pin *wl_uart_pins_active;
++static const struct wl_bt_rail *wl_bt_rails_active;
++static unsigned wl_bt_nrails;
+ 
+ /* RCG registers relative to cmd_rcgr (clk-rcg2.c) */
+ #define RCG_CMD         0x00u
+@@ -605,7 +627,7 @@
+ 		wl.tlmm = ml_io_map(WL_TLMM_E_PA, 0x50000);
+ 	}
+ 	if (!wl.se) {
+-		wl.se = ml_io_map(WL_SE6_PA, 0x4000);
++		wl.se = ml_io_map(wl_se_pa, 0x4000);
+ 	}
+ 	if (!wl.smmu) {
+ 		wl.smmu = ml_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
+@@ -617,7 +639,7 @@
+ 		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
+ 	}
+ 	if (!wl.wrap) {
+-		wl.wrap = ml_io_map(WL_QUP0_PA, 0x1000);        /* optional: version only */
++		wl.wrap = ml_io_map(wl_wrap_pa, 0x1000);        /* optional: version only */
+ 	}
+ 	return wl.gcc && wl.tlmm && wl.se && wl.smmu && wl.smem && wl.mutex;
+ }
+@@ -634,8 +656,8 @@
+ static void
+ wl_dump_gcc(void)
+ {
+-	static const struct { const char *name; uint32_t off; } clk[] = {
+-		{ "wrap0 m_ahb", CBCR_M_AHB }, { "wrap0 s_ahb", CBCR_S_AHB }, { "wrap0 s6", CBCR_S6 },
++	const struct { const char *name; uint32_t off; } clk[] = {
++		{ "wrap m_ahb", wl_cbcr_m_ahb }, { "wrap s_ahb", wl_cbcr_s_ahb }, { "wrap se", wl_cbcr_se },
+ 		{ "mss cfg_ahb", 0x8a000 }, { "mss q6_memnoc_axi", 0x8a154 }, { "mss snoc_axi", 0x8a150 },
+ 		{ "mss mfab_axis", 0x8a004 }, { "boot_rom_ahb", 0x38004 }, { "prng_ahb", 0x34004 },
+ 	};
+@@ -644,17 +666,17 @@
+ 		printf("SWEET WLAN: GCC %-18s CBCR %#x = %#010x (%s)\n", clk[i].name, clk[i].off, v,
+ 		    (v & (1u << 31)) ? "off" : "on");
+ 	}
+-	printf("SWEET WLAN: GCC vote 0x5200c=%#x 0x52004=%#x (mss_gpll0_div bit17)\n",
+-	    wl_rd(wl.gcc, GCC_VOTE_WRAP0), wl_rd(wl.gcc, 0x52004));
++	printf("SWEET WLAN: GCC vote %#x=%#x 0x52004=%#x (mss_gpll0_div bit17)\n",
++	    wl_gcc_vote, wl_rd(wl.gcc, wl_gcc_vote), wl_rd(wl.gcc, 0x52004));
+ }
+ 
+ /* DFS performance levels of the S6 root clock (clk-rcg2.c clk_rcg2_dfs): decode Hz. */
+ static uint64_t
+ wl_dfs_level_hz(unsigned lvl)
+ {
+-	uint32_t cfg = wl_rd(wl.gcc, RCG_S6 + 0x1c + 0x24 * lvl);
+-	uint32_t m = wl_rd(wl.gcc, RCG_S6 + 0x20 + 0x24 * lvl);
+-	uint32_t nr = wl_rd(wl.gcc, RCG_S6 + 0x24 + 0x24 * lvl);
++	uint32_t cfg = wl_rd(wl.gcc, wl_rcg_se + 0x1c + 0x24 * lvl);
++	uint32_t m = wl_rd(wl.gcc, wl_rcg_se + 0x20 + 0x24 * lvl);
++	uint32_t nr = wl_rd(wl.gcc, wl_rcg_se + 0x24 + 0x24 * lvl);
+ 	unsigned src = (cfg >> 8) & 7, hid = cfg & 0x1f, mode = (cfg >> 12) & 3;
+ 	uint64_t parent = src == 0 ? 19200000ull : src == 1 ? GPLL0_HZ : src == 6 ? GPLL0_HZ / 2 : 0;
+ 	if (!parent || cfg == 0xffffffffu) {
+@@ -674,32 +696,33 @@
+ static void
+ wl_dump_dfs(void)
+ {
+-	uint32_t dfs = wl_rd(wl.gcc, RCG_S6 + 0x14);
+-	printf("SWEET WLAN: S6 RCG cmd=%#x cfg=%#x dfs-cmd=%#x (%s)\n", wl_rd(wl.gcc, RCG_S6),
+-	    wl_rd(wl.gcc, RCG_S6 + 4), dfs, (dfs & 1) ? "DFS on" : "DFS off: plain RCG");
++	uint32_t dfs = wl_rd(wl.gcc, wl_rcg_se + 0x14);
++	printf("SWEET WLAN: SE RCG (%#x) cmd=%#x cfg=%#x dfs-cmd=%#x (%s)\n", wl_rcg_se,
++	    wl_rd(wl.gcc, wl_rcg_se), wl_rd(wl.gcc, wl_rcg_se + 4), dfs, (dfs & 1) ? "DFS on" : "DFS off: plain RCG");
+ 	for (unsigned l = 0; l < 8; l++) {
+-		printf("SWEET WLAN: S6 DFS level %u: cfg %#x m %#x n %#x -> %llu Hz\n", l,
+-		    wl_rd(wl.gcc, RCG_S6 + 0x1c + 0x24 * l), wl_rd(wl.gcc, RCG_S6 + 0x20 + 0x24 * l),
+-		    wl_rd(wl.gcc, RCG_S6 + 0x24 + 0x24 * l), wl_dfs_level_hz(l));
++		printf("SWEET WLAN: SE DFS level %u: cfg %#x m %#x n %#x -> %llu Hz\n", l,
++		    wl_rd(wl.gcc, wl_rcg_se + 0x1c + 0x24 * l), wl_rd(wl.gcc, wl_rcg_se + 0x20 + 0x24 * l),
++		    wl_rd(wl.gcc, wl_rcg_se + 0x24 + 0x24 * l), wl_dfs_level_hz(l));
+ 	}
+ }
+ 
+ static void
+ wl_dump_gpio(void)
+ {
+-	static const char *const role[] = { "CTS", "RFR", "TX", "RX" };
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t cfg = wl_rd(wl.tlmm, (45 + i) * 0x1000u);
+-		uint32_t io = wl_rd(wl.tlmm, (45 + i) * 0x1000u + 4);
++		unsigned pin = wl_uart_pins_active[i].pin;
++		uint32_t cfg = wl_rd(wl.tlmm, pin * 0x1000u);
++		uint32_t io = wl_rd(wl.tlmm, pin * 0x1000u + 4);
+ 		printf("SWEET WLAN: TLMM EAST gpio%u (%s) ctl=%#x func=%u pull=%u drv=%u oe=%u in=%u\n",
+-		    45 + i, role[i], cfg, (cfg >> 2) & 0xf, cfg & 3, (cfg >> 6) & 7, (cfg >> 9) & 1, io & 1);
++		    pin, wl_uart_pins_active[i].role, cfg, (cfg >> 2) & 0xf, cfg & 3, (cfg >> 6) & 7,
++		    (cfg >> 9) & 1, io & 1);
+ 	}
+ }
+ 
+ static bool
+ wl_se_clocks_ok(void)
+ {
+-	return cbcr_on(CBCR_M_AHB) && cbcr_on(CBCR_S_AHB) && cbcr_on(CBCR_S6);
++	return cbcr_on(wl_cbcr_m_ahb) && cbcr_on(wl_cbcr_s_ahb) && cbcr_on(wl_cbcr_se);
+ }
+ 
+ static void
+@@ -935,14 +958,14 @@
+ static bool
+ wl_clocks_on(void)
+ {
+-	wl.vote_before = wl_rd(wl.gcc, GCC_VOTE_WRAP0);
+-	wl_wr(wl.gcc, GCC_VOTE_WRAP0, wl.vote_before | VOTE_M_AHB | VOTE_S_AHB | VOTE_S6);
++	wl.vote_before = wl_rd(wl.gcc, wl_gcc_vote);
++	wl_wr(wl.gcc, wl_gcc_vote, wl.vote_before | wl_vote_m_ahb | wl_vote_s_ahb | wl_vote_se);
+ 	for (unsigned i = 0; i < 2000 && !wl_se_clocks_ok(); i++) {
+ 		delay(10);
+ 	}
+ 	if (!wl_se_clocks_ok()) {
+-		printf("SWEET WLAN: SE6 clock branches did not come on: m_ahb %#x s_ahb %#x s6 %#x\n",
+-		    wl_rd(wl.gcc, CBCR_M_AHB), wl_rd(wl.gcc, CBCR_S_AHB), wl_rd(wl.gcc, CBCR_S6));
++		printf("SWEET WLAN: SE clock branches did not come on: m_ahb %#x s_ahb %#x se %#x\n",
++		    wl_rd(wl.gcc, wl_cbcr_m_ahb), wl_rd(wl.gcc, wl_cbcr_s_ahb), wl_rd(wl.gcc, wl_cbcr_se));
+ 		return false;
+ 	}
+ 	return true;
+@@ -952,20 +975,27 @@
+ wl_clocks_off(void)
+ {
+ 	/* put back only the bits we added */
+-	uint32_t now = wl_rd(wl.gcc, GCC_VOTE_WRAP0);
+-	uint32_t add = (VOTE_M_AHB | VOTE_S_AHB | VOTE_S6) & ~wl.vote_before;
+-	wl_wr(wl.gcc, GCC_VOTE_WRAP0, now & ~add);
++	uint32_t now = wl_rd(wl.gcc, wl_gcc_vote);
++	uint32_t add = (wl_vote_m_ahb | wl_vote_s_ahb | wl_vote_se) & ~wl.vote_before;
++	wl_wr(wl.gcc, wl_gcc_vote, now & ~add);
+ }
+ 
+-/* ------------------------------------------------ TLMM: qup6 UART pins */
++/* ------------------------------------------------ TLMM: BT UART pins */
+ 
+-/* mainline sdm845.dtsi qup_uart6_4pin (what beryllium.dtsi uses); function qup6 = mux 1 */
+-static const struct { unsigned pin, pull, drive; const char *role; } wl_uart_pins[] = {
++/* SDM845 qup_uart6_4pin (beryllium); function qup6 = mux 1 */
++static const struct wl_bt_pin wl_uart_pins_be[] = {
+ 	{ 45, 1 /* pull-down */, 0 /* 2 mA */, "CTS" },
+ 	{ 46, 0 /* bias-disable */, 0, "RFR" },
+ 	{ 47, 0, 0, "TX" },
+ 	{ 48, 3 /* pull-up */, 0, "RX" },
+ };
++/* SM8150 qupv3_se13_4uart (raphael); function qup13 = mux 1 */
++static const struct wl_bt_pin wl_uart_pins_ra[] = {
++	{ 43, 1 /* pull-down */, 0 /* 2 mA */, "CTS" },
++	{ 44, 0 /* bias-disable */, 0, "RFR" },
++	{ 45, 0, 0, "TX" },
++	{ 46, 3 /* pull-up */, 0, "RX" },
++};
+ #define WL_QUP6_FUNC    1u
+ #define TLMM_FUNC_PULL_DRV_MASK 0x1ffu      /* pull [1:0], func [5:2], drive [8:6]; bit 9 (OE) kept */
+ 
+@@ -974,22 +1004,22 @@
+ {
+ 	bool ok = true;
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t off = wl_uart_pins[i].pin * 0x1000u;
++		uint32_t off = wl_uart_pins_active[i].pin * 0x1000u;
+ 		uint32_t cfg = wl_rd(wl.tlmm, off);
+ 		if (cfg == 0xffffffffu) {
+-			printf("SWEET WLAN: TLMM gpio%u reads all ones: stop\n", wl_uart_pins[i].pin);
++			printf("SWEET WLAN: TLMM gpio%u reads all ones: stop\n", wl_uart_pins_active[i].pin);
+ 			return false;
+ 		}
+ 		wl.pin_orig[i] = cfg;
+ 	}
+ 	wl.pins_saved = true;
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t off = wl_uart_pins[i].pin * 0x1000u;
++		uint32_t off = wl_uart_pins_active[i].pin * 0x1000u;
+ 		uint32_t cfg = (wl.pin_orig[i] & ~TLMM_FUNC_PULL_DRV_MASK) | (WL_QUP6_FUNC << 2) |
+-		    wl_uart_pins[i].pull | (wl_uart_pins[i].drive << 6);
++		    wl_uart_pins_active[i].pull | (wl_uart_pins_active[i].drive << 6);
+ 		printf("SWEET WLAN: TLMM gpio%u (%s): was %#x -> func %u pull %u drive %u mA\n",
+-		    wl_uart_pins[i].pin, wl_uart_pins[i].role, wl.pin_orig[i], WL_QUP6_FUNC,
+-		    wl_uart_pins[i].pull, 2 * (wl_uart_pins[i].drive + 1));
++		    wl_uart_pins_active[i].pin, wl_uart_pins_active[i].role, wl.pin_orig[i], WL_QUP6_FUNC,
++		    wl_uart_pins_active[i].pull, 2 * (wl_uart_pins_active[i].drive + 1));
+ 		ok &= wl_wrv(wl.tlmm, "TLMM", off, cfg, TLMM_FUNC_PULL_DRV_MASK);
+ 	}
+ 	return ok;
+@@ -1002,7 +1032,7 @@
+ 		return;
+ 	}
+ 	for (unsigned i = 0; i < 4; i++) {
+-		(void)wl_wrv(wl.tlmm, "TLMM(restore)", wl_uart_pins[i].pin * 0x1000u, wl.pin_orig[i],
++		(void)wl_wrv(wl.tlmm, "TLMM(restore)", wl_uart_pins_active[i].pin * 0x1000u, wl.pin_orig[i],
+ 		    TLMM_FUNC_PULL_DRV_MASK);
+ 	}
+ 	wl.pins_saved = false;
+@@ -1054,7 +1084,7 @@
+ wl_gpll0_check(void)
+ {
+ 	uint32_t mode = wl_rd(wl.gcc, PLL_MODE), l = wl_rd(wl.gcc, PLL_L_VAL);
+-	uint32_t user = wl_rd(wl.gcc, PLL_USER_CTL), frac = wl_rd(wl.gcc, PLL_FRAC) & 0xffffu;
++	uint32_t user = wl_rd(wl.gcc, PLL_USER_CTL), frac = wl_rd(wl.gcc, wl_pll_frac_off) & 0xffffu;
+ 	unsigned pd = (user >> 8) & 0xf;
+ 	unsigned div = pd == 0 ? 1 : pd == 1 ? 2 : pd == 3 ? 4 : pd == 7 ? 8 : 0;
+ 	uint64_t main_hz = XO_HZ * (l & 0xffffu) + ((XO_HZ * frac) >> 16);
+@@ -1091,17 +1121,17 @@
+ static bool
+ wl_rcg_update(void)
+ {
+-	uint32_t cmd = wl_rd(wl.gcc, RCG_S6 + RCG_CMD);
+-	wl_wr(wl.gcc, RCG_S6 + RCG_CMD, cmd | CMD_UPDATE);
++	uint32_t cmd = wl_rd(wl.gcc, wl_rcg_se + RCG_CMD);
++	wl_wr(wl.gcc, wl_rcg_se + RCG_CMD, cmd | CMD_UPDATE);
+ 	for (unsigned i = 0; i < 2000; i++) {
+-		if (!(wl_rd(wl.gcc, RCG_S6 + RCG_CMD) & CMD_UPDATE)) {
++		if (!(wl_rd(wl.gcc, wl_rcg_se + RCG_CMD) & CMD_UPDATE)) {
+ 			printf("SWEET WLAN: RCG CMD %#x -> UPDATE set (wrote %#x), cleared after %u polls, cmd now %#x\n",
+-			    cmd, cmd | CMD_UPDATE, i, wl_rd(wl.gcc, RCG_S6 + RCG_CMD));
++			    cmd, cmd | CMD_UPDATE, i, wl_rd(wl.gcc, wl_rcg_se + RCG_CMD));
+ 			return true;
+ 		}
+ 		delay(10);
+ 	}
+-	printf("SWEET WLAN: RCG UPDATE did not clear: cmd %#x\n", wl_rd(wl.gcc, RCG_S6 + RCG_CMD));
++	printf("SWEET WLAN: RCG UPDATE did not clear: cmd %#x\n", wl_rd(wl.gcc, wl_rcg_se + RCG_CMD));
+ 	return false;
+ }
+ 
+@@ -1112,12 +1142,12 @@
+ 	uint32_t cfg;
+ 	bool ok = true;
+ 	if (with_mnd) {
+-		ok &= wl_wrv(wl.gcc, "GCC", RCG_S6 + RCG_M, m & RCG_MND_MASK, RCG_MND_MASK);
+-		ok &= wl_wrv(wl.gcc, "GCC", RCG_S6 + RCG_N, n & RCG_MND_MASK, RCG_MND_MASK);
+-		ok &= wl_wrv(wl.gcc, "GCC", RCG_S6 + RCG_D, d & RCG_MND_MASK, RCG_MND_MASK);
++		ok &= wl_wrv(wl.gcc, "GCC", wl_rcg_se + RCG_M, m & RCG_MND_MASK, RCG_MND_MASK);
++		ok &= wl_wrv(wl.gcc, "GCC", wl_rcg_se + RCG_N, n & RCG_MND_MASK, RCG_MND_MASK);
++		ok &= wl_wrv(wl.gcc, "GCC", wl_rcg_se + RCG_D, d & RCG_MND_MASK, RCG_MND_MASK);
+ 	}
+-	cfg = (wl_rd(wl.gcc, RCG_S6 + RCG_CFG) & ~RCG_CFG_MASK) | (cfg_bits & RCG_CFG_MASK);
+-	ok &= wl_wrv(wl.gcc, "GCC", RCG_S6 + RCG_CFG, cfg, RCG_CFG_MASK);
++	cfg = (wl_rd(wl.gcc, wl_rcg_se + RCG_CFG) & ~RCG_CFG_MASK) | (cfg_bits & RCG_CFG_MASK);
++	ok &= wl_wrv(wl.gcc, "GCC", wl_rcg_se + RCG_CFG, cfg, RCG_CFG_MASK);
+ 	if (!ok) {
+ 		return false;
+ 	}
+@@ -1130,17 +1160,18 @@
+ 	if (wl.rcg_saved) {
+ 		return true;
+ 	}
+-	if (wl_rd(wl.gcc, RCG_S6 + RCG_DFS_ENABLE) & 1) {
+-		printf("SWEET WLAN: S6 RCG is in DFS mode (dfs-cmd %#x): the non-DFS path does not apply, stop\n",
+-		    wl_rd(wl.gcc, RCG_S6 + RCG_DFS_ENABLE));
++	if (wl_rd(wl.gcc, wl_rcg_se + RCG_DFS_ENABLE) & 1) {
++		printf("SWEET WLAN: SE RCG is in DFS mode (dfs-cmd %#x): the non-DFS path does not apply, stop\n",
++		    wl_rd(wl.gcc, wl_rcg_se + RCG_DFS_ENABLE));
+ 		return false;
+ 	}
+-	wl.rcg_orig[0] = wl_rd(wl.gcc, RCG_S6 + RCG_CFG);
+-	wl.rcg_orig[1] = wl_rd(wl.gcc, RCG_S6 + RCG_M);
+-	wl.rcg_orig[2] = wl_rd(wl.gcc, RCG_S6 + RCG_N);
+-	wl.rcg_orig[3] = wl_rd(wl.gcc, RCG_S6 + RCG_D);
++	wl.rcg_orig[0] = wl_rd(wl.gcc, wl_rcg_se + RCG_CFG);
++	wl.rcg_orig[1] = wl_rd(wl.gcc, wl_rcg_se + RCG_M);
++	wl.rcg_orig[2] = wl_rd(wl.gcc, wl_rcg_se + RCG_N);
++	wl.rcg_orig[3] = wl_rd(wl.gcc, wl_rcg_se + RCG_D);
+ 	wl.rcg_saved = true;
+-	printf("SWEET WLAN: S6 RCG saved: cmd %#x cfg %#x m %#x n %#x d %#x\n", wl_rd(wl.gcc, RCG_S6),
++	printf("SWEET WLAN: SE RCG (%#x) saved: cmd %#x cfg %#x m %#x n %#x d %#x\n", wl_rcg_se,
++	    wl_rd(wl.gcc, wl_rcg_se),
+ 	    wl.rcg_orig[0], wl.rcg_orig[1], wl.rcg_orig[2], wl.rcg_orig[3]);
+ 	return true;
+ }
+@@ -1153,12 +1184,12 @@
+ 	}
+ 	printf("SWEET WLAN: restoring the original S6 RCG config\n");
+ 	/* the saved CFG is written verbatim (HW_CLK_CTRL included): mask = all bits */
+-	bool ok = wl_wrv(wl.gcc, "GCC(restore)", RCG_S6 + RCG_M, wl.rcg_orig[1], RCG_MND_MASK);
+-	ok &= wl_wrv(wl.gcc, "GCC(restore)", RCG_S6 + RCG_N, wl.rcg_orig[2], RCG_MND_MASK);
+-	ok &= wl_wrv(wl.gcc, "GCC(restore)", RCG_S6 + RCG_D, wl.rcg_orig[3], RCG_MND_MASK);
+-	ok &= wl_wrv(wl.gcc, "GCC(restore)", RCG_S6 + RCG_CFG, wl.rcg_orig[0], RCG_CFG_MASK);
++	bool ok = wl_wrv(wl.gcc, "GCC(restore)", wl_rcg_se + RCG_M, wl.rcg_orig[1], RCG_MND_MASK);
++	ok &= wl_wrv(wl.gcc, "GCC(restore)", wl_rcg_se + RCG_N, wl.rcg_orig[2], RCG_MND_MASK);
++	ok &= wl_wrv(wl.gcc, "GCC(restore)", wl_rcg_se + RCG_D, wl.rcg_orig[3], RCG_MND_MASK);
++	ok &= wl_wrv(wl.gcc, "GCC(restore)", wl_rcg_se + RCG_CFG, wl.rcg_orig[0], RCG_CFG_MASK);
+ 	ok &= wl_rcg_update();
+-	printf("SWEET WLAN: S6 RCG restore %s (cbcr s6 %#x)\n", ok ? "ok" : "FAILED", wl_rd(wl.gcc, CBCR_S6));
++	printf("SWEET WLAN: SE RCG restore %s (cbcr se %#x)\n", ok ? "ok" : "FAILED", wl_rd(wl.gcc, wl_cbcr_se));
+ 	wl.rcg_saved = false;
+ 	wl.rcg_row = -1;
+ }
+@@ -1212,13 +1243,13 @@
+ 	if (!wl_rcg_write(f->m, f->n ? ~(uint32_t)(f->n - f->m) : 0, f->n ? ~(uint32_t)f->n : 0, cfg, f->n != 0)) {
+ 		return false;
+ 	}
+-	if (!cbcr_on(CBCR_S6)) {
+-		printf("SWEET WLAN: S6 branch went off after the RCG update (cbcr %#x)\n", wl_rd(wl.gcc, CBCR_S6));
++	if (!cbcr_on(wl_cbcr_se)) {
++		printf("SWEET WLAN: SE branch went off after the RCG update (cbcr %#x)\n", wl_rd(wl.gcc, wl_cbcr_se));
+ 		return false;
+ 	}
+-	printf("SWEET WLAN: S6 RCG now cmd %#x cfg %#x m %#x n %#x d %#x, cbcr s6 %#x\n", wl_rd(wl.gcc, RCG_S6),
+-	    wl_rd(wl.gcc, RCG_S6 + RCG_CFG), wl_rd(wl.gcc, RCG_S6 + RCG_M), wl_rd(wl.gcc, RCG_S6 + RCG_N),
+-	    wl_rd(wl.gcc, RCG_S6 + RCG_D), wl_rd(wl.gcc, CBCR_S6));
++	printf("SWEET WLAN: SE RCG now cmd %#x cfg %#x m %#x n %#x d %#x, cbcr se %#x\n", wl_rd(wl.gcc, wl_rcg_se),
++	    wl_rd(wl.gcc, wl_rcg_se + RCG_CFG), wl_rd(wl.gcc, wl_rcg_se + RCG_M), wl_rd(wl.gcc, wl_rcg_se + RCG_N),
++	    wl_rd(wl.gcc, wl_rcg_se + RCG_D), wl_rd(wl.gcc, wl_cbcr_se));
+ 	return true;
+ }
+ 
+@@ -2666,9 +2697,12 @@
+ 	}
+ }
+ 
+-static const struct { const char *res; unsigned mv; } wl_bt_rails[] = {
++static const struct wl_bt_rail wl_bt_rails_be[] = {
+ 	{ "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 },
+ };
++static const struct wl_bt_rail wl_bt_rails_ra[] = {
++	{ "ldoa7", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3312 },
++};
+ 
+ static void
+ wl_bt(void)
+@@ -2694,9 +2728,9 @@
+ 		goto out_restore;
+ 	}
+ 	wl_baud_plan();
+-	for (n = 0; n < sizeof(wl_bt_rails) / sizeof(wl_bt_rails[0]); n++) {
+-		err = sweet_rpmh_vreg_set(wl_bt_rails[n].res, wl_bt_rails[n].mv, true);
+-		printf("SWEET WLAN: rail %s %u mV -> %d\n", wl_bt_rails[n].res, wl_bt_rails[n].mv, err);
++	for (n = 0; n < wl_bt_nrails; n++) {
++		err = sweet_rpmh_vreg_set(wl_bt_rails_active[n].res, wl_bt_rails_active[n].mv, true);
++		printf("SWEET WLAN: rail %s %u mV -> %d\n", wl_bt_rails_active[n].res, wl_bt_rails_active[n].mv, err);
+ 		if (err) {
+ 			goto out_restore;
+ 		}
+@@ -2769,8 +2803,7 @@
+ 	 * after voting ldoa7 (1.8 V) off, so something else on the board needs it
+ 	 * (0117 made keep=1 the default; 0118 removes the off path and sweetwlankeep).
+ 	 */
+-	printf("SWEET WLAN: rails left on (%u of %u voted by this stage)\n", n,
+-	    (unsigned)(sizeof(wl_bt_rails) / sizeof(wl_bt_rails[0])));
++	printf("SWEET WLAN: rails left on (%u of %u voted by this stage)\n", n, wl_bt_nrails);
+ 	wl_rx_stop();
+ 	wl_se_clk_restore();
+ 	wl_rcg_restore();
+@@ -2810,8 +2843,34 @@
+ 	unsigned stage = 0, delay_s = 90;
+ 	thread_t thread;
+ 
+-	if (wl.started || !sweet_board_beryllium()) {
++	if (wl.started || (!sweet_board_beryllium() && !sweet_board_raphael())) {
+ 		return;
++	}
++	if (sweet_board_raphael()) {
++		/*
++		 * 0310: raphael (SM8150) WCN3990 Bluetooth parameters:
++		 * qupv3_se13_4uart @ 0x00c8c000 (wrapper 2 @ 0x00cc0000), TLMM EAST GPIO 43-46 (qup13, func 1),
++		 * GCC vote 0x52014 (wrap2 m_ahb bit1, s_ahb bit2, s3 bit7), CBCR 0x1e004/0x1e008/0x1e4d4,
++		 * RCG 0x1e4d8, Trion GPLL0 alpha at 0x40, PM8150/PM8150L rails ldoa7/ldoc2/ldoc11.
++		 */
++		wl_se_pa = WL_SE13_PA_SM8150;
++		wl_wrap_pa = WL_QUP2_PA_SM8150;
++		wl_gcc_vote = 0x52014u;
++		wl_vote_m_ahb = (1u << 1);
++		wl_vote_s_ahb = (1u << 2);
++		wl_vote_se = (1u << 7);
++		wl_cbcr_m_ahb = 0x1e004u;
++		wl_cbcr_s_ahb = 0x1e008u;
++		wl_cbcr_se = 0x1e4d4u;
++		wl_rcg_se = 0x1e4d8u;
++		wl_pll_frac_off = PLL_ALPHA_SM8150;
++		wl_uart_pins_active = wl_uart_pins_ra;
++		wl_bt_rails_active = wl_bt_rails_ra;
++		wl_bt_nrails = (unsigned)(sizeof(wl_bt_rails_ra) / sizeof(wl_bt_rails_ra[0]));
++	} else {
++		wl_uart_pins_active = wl_uart_pins_be;
++		wl_bt_rails_active = wl_bt_rails_be;
++		wl_bt_nrails = (unsigned)(sizeof(wl_bt_rails_be) / sizeof(wl_bt_rails_be[0]));
+ 	}
+ 	(void)PE_parse_boot_argn("sweetwlan", &stage, sizeof(stage));
+ 	if (stage == 0) {
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -354,6 +354,7 @@
+ static const struct { const char *res; unsigned lo, hi; } rh_wcn_rails[] = {
+ 	{ "ldoa5", 800, 800 }, { "ldoa7", 1800, 1800 }, { "ldoa17", 1304, 1304 },
+ 	{ "ldoa23", 3300, 3312 }, { "ldoa25", 3300, 3312 },
++	{ "ldoc2", 1304, 1304 }, { "ldoc11", 3300, 3312 },
+ };
+ 
+ /* Read-only: RSC geometry check, cmd-db lookup, no TCS access. */
+@@ -376,7 +377,7 @@
+ sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable)
+ {
+ 	unsigned i;
+-	if (!sweet_board_beryllium() || !res) {
++	if ((!sweet_board_beryllium() && !sweet_board_raphael()) || !res) {
+ 		return EINVAL;
+ 	}
+ 	for (i = 0; i < sizeof(rh_wcn_rails) / sizeof(rh_wcn_rails[0]); ++i) {
